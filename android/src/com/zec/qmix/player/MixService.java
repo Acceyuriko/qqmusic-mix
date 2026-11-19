@@ -102,6 +102,7 @@ public class MixService extends Service {
     final ExecutorService dlEx = Executors.newSingleThreadExecutor();  // 预下载，同一时间只下一首
     final ExecutorService lrcEx = Executors.newSingleThreadExecutor();  // 拿歌词
     final ExecutorService repEx = Executors.newSingleThreadExecutor();  // 上报最近播放
+    final ExecutorService fillEx = Executors.newSingleThreadExecutor();  // 补歌、换歌：网络慢时要等很久，不能挡住 ex 上的切歌
     final Map<String, Long> reportedAt = new HashMap<>();  // mid -> 上次上报时间，只在主线程用
     int playedMs;        // 这首歌实际播了多久（每 200ms 加一次），到 30 秒上报
     boolean reportedThis;  // 这次播放已经调过上报（长歌 30 秒报过，放完就不再报）
@@ -171,7 +172,7 @@ public class MixService extends Service {
 
     final Runnable saveTick = new Runnable() {
         @Override public void run() {
-            if (playing) writeState();
+            if (playing) writeState(false);  // 每 2 秒一次，用 apply，不卡主线程
             main.postDelayed(this, 2000);
         }
     };
@@ -205,7 +206,7 @@ public class MixService extends Service {
                 mp.seekTo(pendSeek);
                 pendSeek = 0;
             } else {
-                writeState();
+                writeState(true);
             }
             applyLevel(mp, resumed);
             playedMs = 0;
@@ -228,8 +229,7 @@ public class MixService extends Service {
             // 坏的缓存文件删掉，下次重新下载。播的是流时这个文件不存在，delete 无副作用。
             Track t = cur;
             if (t != null) new File(audioDir, t.mid).delete();
-            why = "失败跳过";
-            next(true);
+            playFailed();
             return true;
         });
 
@@ -296,7 +296,7 @@ public class MixService extends Service {
             return true;
         } catch (Exception e) {
             // 没网是 IOException（解析不了域名、连不上、超时）；别的（接口报错）当 cookie / 登录问题
-            loadErr = e instanceof IOException ? "网络不通，联网后按播放重试" : "加载收藏失败，请重新登录（长按歌名）";
+            loadErr = e instanceof IOException ? OFFLINE : "加载收藏失败，请重新登录（长按歌名）";
             L.i("load favs fail " + e.getClass().getSimpleName());
         }
         status = loadErr;
@@ -304,11 +304,31 @@ public class MixService extends Service {
         return false;
     }
 
-    void refill() {
+    /** 补歌要避开的歌：队列里的 + 最近播过的 NO_REPEAT-1 首（队首正在播的算 1 首）。在 queue 锁里一次拷 queue 和 stack，再取，别的线程同时改也不会出错。 */
+    List<Track> avoidList() {
+        List<Track> a, s;
+        synchronized (queue) {
+            a = new ArrayList<>(queue);
+            s = new ArrayList<>(stack);
+        }
+        a.addAll(s.subList(Math.max(0, s.size() - (NO_REPEAT - 1)), s.size()));
+        return a;
+    }
+
+    /** 同一时间只有一个补歌或换歌在跑：refill 和 replaceNoUrl 共用 this 这把锁（网络慢时后来的要等）；avoid 和队列长度拿到锁后才读。 */
+    synchronized void refill() {
+        mixer.refreshFavs();  // 每天一次
+        if (mixer.netFail) {
+            // 上次补歌遇到网络错误：先看有没有网，没网就不补（不然每首歌都等一次超时）
+            if (!Qq.online()) {
+                L.i("refill skip: offline");
+                showQueue();
+                return;
+            }
+            mixer.netFail = false;
+        }
         List<Track> add = new ArrayList<>();
-        // 新补的歌不能和队列里的、最近播过的 NO_REPEAT 首（队首正在播的算 1 首）重复
-        List<Track> avoid = new ArrayList<>(queue);
-        avoid.addAll(stack.subList(Math.max(0, stack.size() - (NO_REPEAT - 1)), stack.size()));
+        List<Track> avoid = avoidList();
         while (queue.size() + add.size() < 7) {
             Track t;
             try {
@@ -330,12 +350,12 @@ public class MixService extends Service {
     void showQueue() {
         synchronized (queue) {
             if (queue.isEmpty()) {
-                status = loaded ? "没歌了" : loadErr;
+                status = !loaded ? loadErr : mixer.netFail ? OFFLINE : "没歌了";
                 return;
             }
             cur = queue.get(0);
             up = new ArrayList<>(queue.subList(1, Math.min(6, queue.size())));
-            status = "";
+            if (!offlineStop) status = "";  // 断网停下的提示留着，按播放/下一首才清
         }
     }
 
@@ -350,7 +370,7 @@ public class MixService extends Service {
             t = queue.isEmpty() ? null : queue.get(0);
         }
         if (t == null) {
-            status = loaded ? "没歌了" : loadErr;
+            showQueue();  // 队列空时设状态（没歌了 / 没网 / 加载失败）
             loading = false;  // 上一首失败跳过来时 loading 还是 true，不清掉的话点播放会卡在「在播」
             playing = false;  // 没歌可放，显示「播放」、状态 PAUSED
             main.post(() -> player.reset());  // 停掉上一首，不然它会接着放完
@@ -359,6 +379,7 @@ public class MixService extends Service {
         }
         ready = false;
         loading = true;
+        final int s0 = seq;
         pos0 = seek;
         if (seek == 0) dur0 = 0;
         final Track ft = t;
@@ -372,6 +393,12 @@ public class MixService extends Service {
             } catch (Exception ignored) {
             }
             if (u != null) ft.url = u;
+        }
+        boolean off = !hit && ft.url.isEmpty() && !Qq.online();
+        if (seq != s0) return false;  // 检查期间用户已经切歌：这次作废
+        if (off) {
+            stopOffline();
+            return false;
         }
         if (!hit && ft.url.isEmpty()) {
             L.i("play fail " + ft.mid);
@@ -399,6 +426,10 @@ public class MixService extends Service {
                 player.reset();
                 player.setDataSource(src);
                 player.prepareAsync();
+                // 丢包型断网时播放器会一直等（实测 3 分钟没报错）：流 15 秒还没准备好就当放不了
+                if (!hit) main.postDelayed(() -> {
+                    if (seq == s0 && cur == ft && loading && !ready) playFailed();
+                }, 15000);
             } catch (Exception e) {
                 status = "播放失败";
                 why = "失败跳过";
@@ -558,6 +589,7 @@ public class MixService extends Service {
                 if (u == null) {
                     // 服务器很快答「没有」才是这首没地址；拖到超时是网络不好，换歌也没用
                     if (SystemClock.elapsedRealtime() - t0 > 4000) throw new Exception("no url (slow)");
+                    if (!Qq.online()) throw new Exception("no url (offline)");
                     L.i("cache no url " + mid + " -> replace");
                     replaceNoUrl(mid);
                     return;
@@ -586,28 +618,61 @@ public class MixService extends Service {
         });
     }
 
+    static final String OFFLINE = "网络不通，联网后按播放重试";
+    volatile int seq;  // next/prev/重新加载时加 1，让旧的失败检查和旧的 15 秒定时器作废
+    volatile boolean offlineStop;  // 断网停下后为 true：补歌结束的 showQueue 不能把提示清掉
+
+    /** 这首放不了（播放器出错，或流 15 秒还没准备好）：有网就跳过，没网停在这首。 */
+    void playFailed() {
+        why = "失败跳过";
+        // 同 next()：马上标成换歌中（出错后的 player 不能再读进度）
+        ready = false;
+        loading = true;
+        final int s = seq;
+        ex.execute(() -> {
+            boolean on = Qq.online();
+            if (seq != s) return;  // 检查期间用户已经切歌/上一首/重新播放：这个结果作废
+            if (on) next(true);
+            else stopOffline();
+        });
+    }
+
+    /** 断网：停在这首（队列不动），状态行提示。联网后按播放就从这首继续。 */
+    void stopOffline() {
+        L.i("offline: stop at " + (cur == null ? "" : cur.mid));
+        playing = false;
+        loading = false;
+        ready = false;
+        offlineStop = true;
+        if (cur != null) cur.url = "";  // 联网后按播放重新取地址，不用过期的旧地址
+        status = OFFLINE;
+        main.post(() -> player.reset());  // 停掉还没放完的旧流
+        notifyUpdate();
+    }
+
     /** 预下载发现队里第 2 首没地址：换成同类型的另一首（避开队里和最近 19 首），队列还是 7 首、类型顺序不变。 */
     void replaceNoUrl(String mid) {
-        ex.execute(() -> {
+        fillEx.execute(() -> {
             Track bad;
-            List<Track> avoid;
             synchronized (queue) {
                 if (queue.size() < 2 || !queue.get(1).mid.equals(mid)) return;  // 已经切走了
                 bad = queue.get(1);
-                avoid = new ArrayList<>(queue);
             }
-            avoid.addAll(stack.subList(Math.max(0, stack.size() - (NO_REPEAT - 1)), stack.size()));
             Track n = null;
-            try {
-                n = mixer.buildOne(bad.kind, avoid);
-            } catch (Exception ignored) {
+            synchronized (MixService.this) {  // 和 refill 同一把锁：不会同时补歌和换歌
+                List<Track> avoid = avoidList();
+                try {
+                    n = mixer.buildOne(bad.kind, avoid);
+                } catch (Exception ignored) {
+                }
             }
             if (n == null) {
                 L.i("replace fail " + mid);  // 留着它，轮到时放不了会快速跳过
                 return;
             }
             synchronized (queue) {
-                queue.set(1, n);  // 队列只在 ex 线程改，这期间它还在第 2 位
+                if (queue.size() < 2 || queue.get(1) != bad) return;  // 补歌期间用户切歌了
+                queue.set(1, n);
                 showQueue();
             }
             L.i("replace " + mid + " -> " + n.mid + " " + n.kind);
@@ -662,6 +727,8 @@ public class MixService extends Service {
         pos0 = pos;
         dur0 = dur;
         mixer.pos = pat;
+        L.i("restore " + digest() + " pos=" + pos);
+        lastDigest = digest();
         return true;
     }
 
@@ -669,7 +736,10 @@ public class MixService extends Service {
         sp.edit().remove("state").apply();
     }
 
-    void writeState() {
+    String lastDigest = "";  // 上次写进日志的队列摘要，变了才再写一行
+
+    /** sync = true 用 commit（马上落盘，换歌、暂停时用，进程马上被杀也不丢）；false 用 apply。 */
+    void writeState(boolean sync) {
         if (queue.isEmpty()) return;
         try {
             JSONArray a = new JSONArray();
@@ -692,13 +762,29 @@ public class MixService extends Service {
             o.put("pos", position());
             o.put("dur", duration());
             o.put("pat", mixer.pos);
-            sp.edit().putString("state", o.toString()).apply();
+            SharedPreferences.Editor e = sp.edit().putString("state", o.toString());
+            if (sync) e.commit();
+            else e.apply();
+            String dg = digest();
+            if (!dg.equals(lastDigest)) {
+                lastDigest = dg;
+                L.i("state saved " + dg);
+            }
         } catch (Exception ignored) {
         }
     }
 
+    /** 队列 mid 前 4 位的短摘要，查「恢复后列表对不对」用。 */
+    String digest() {
+        StringBuilder b = new StringBuilder();
+        synchronized (queue) {
+            for (int i = 0; i < queue.size() && i < 7; i++) b.append(i == 0 ? "" : ",").append(queue.get(i).mid, 0, 4);
+        }
+        return b.toString();
+    }
+
     public void save() {
-        main.post(this::writeState);
+        main.post(() -> writeState(false));
     }
 
     /** 用户按的下一首（界面、通知栏、车机/蓝牙按键）。 */
@@ -709,6 +795,8 @@ public class MixService extends Service {
 
     /** failed = 这首放不了：不进历史栈（不然按上一首又落到它），也不改用户的播放/暂停选择。 */
     void next(boolean failed) {
+        seq++;
+        offlineStop = false;
         if (!failed) playing = true;
         // 马上标成「换歌中」：不然切歌后台还在补歌时来一个「播放」（车机常发），
         // resume() 会对播完的旧歌 start()（旧歌从头再放）或再排一次 playFirst（新歌从头再放）
@@ -719,19 +807,28 @@ public class MixService extends Service {
             ready = false;
             pos0 = 0;
             dur0 = 0;
-            if (!queue.isEmpty()) {
-                Track t = queue.remove(0);
-                if (!failed) stack.add(t);
+            synchronized (queue) {
+                if (!queue.isEmpty()) {
+                    Track t = queue.remove(0);
+                    if (!failed) stack.add(t);
+                }
             }
             // 先放再补歌：补歌要连着调很多次网络，可能很慢，不能让下一首等它
             if (queue.isEmpty()) refill();
             else showQueue();
-            if (playFirst(0)) refill();
+            main.post(() -> writeState(true));  // 队列刚变就落盘：这时被杀，重启后是新歌，不是刚放完的旧歌
+            if (playFirst(0)) {
+                fillEx.execute(() -> {
+                    refill();
+                    save();
+                });
+            }
             save();
         });
     }
 
     public void prev() {
+        offlineStop = false;
         ex.execute(() -> {
             if (stack.isEmpty()) return;
             playing = true;
@@ -742,12 +839,16 @@ public class MixService extends Service {
                 queue.set(0, back);
                 queue.add(1, old);
             }
+            seq++;  // 真正换歌了才作废旧的失败检查
             ready = false;
             loading = true;
             why = "上一首";
             pos0 = 0;
             dur0 = 0;
-            refill();
+            fillEx.execute(() -> {
+                refill();
+                save();
+            });
             playFirst();
             save();
         });
@@ -758,15 +859,17 @@ public class MixService extends Service {
     void resume() {
         if (!ready) {
             if (cur == null && loaded) return;
+            offlineStop = false;
             playing = true;
             notifyUpdate();
             // 正在加载就等它加载完自己开播；没在加载（刚恢复出来）才开始加载
             if (!loading) {
+                seq++;  // 作废旧的失败检查（只在要重新加载时加；加载中按播放不能作废，不然流卡住没人管）
                 final int at = pos0;
                 why = "恢复";
                 ex.execute(() -> {
-                    // 开机没网时歌单没加载，按播放再试；队列里还有歌（恢复出来的）就先放，不等补满
-                    if (!loaded && loadFavs() && queue.isEmpty()) refill();
+                    // 开机没网时歌单没加载，按播放再试；队列空（断网时被放空）要补；队列里还有歌（恢复出来的）就先放，不等补满
+                    if ((loaded || loadFavs()) && queue.isEmpty()) refill();
                     playFirst(at);
                 });
             }
@@ -784,7 +887,7 @@ public class MixService extends Service {
             playing = false;  // 加载中也记下，加载完不开播
             if (ready) {
                 player.pause();
-                writeState();
+                writeState(true);
             } else if (player.isPlaying()) {
                 player.pause();  // 换歌中（补歌、准备新歌）旧歌还在响，也停掉
             }
@@ -989,7 +1092,7 @@ public class MixService extends Service {
     @Override
     public void onDestroy() {
         L.i("service destroy");
-        writeState();
+        writeState(true);
         main.removeCallbacksAndMessages(null);
         inst = null;
         try { player.release(); } catch (Exception ignored) { }
@@ -999,6 +1102,7 @@ public class MixService extends Service {
         lrcEx.shutdownNow();
         repEx.shutdownNow();
         dlEx.shutdownNow();
+        fillEx.shutdownNow();
         analyzer.stop();
         if (dp != null) dp.release();
         unregisterReceiver(noisy);

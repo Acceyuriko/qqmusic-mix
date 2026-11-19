@@ -9,11 +9,16 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 
 public class Qq {
@@ -99,7 +104,7 @@ public class Qq {
     }
 
     public static JSONObject call(String module, String method, JSONObject param) throws Exception {
-        return call(module, method, param, 15000, 20000);
+        return call(module, method, param, 5000, 20000);
     }
 
     static JSONObject call(String module, String method, JSONObject param, int connectMs, int readMs) throws Exception {
@@ -154,6 +159,26 @@ public class Qq {
                     + s.substring(0, Math.min(200, s.length())));
         }
         return r.getJSONObject("data");
+    }
+
+    /** qq.com:443 任一地址能连上就算有网（TCP 连接，最多试 2 个地址，每个 3 秒超时）。只在歌放不了、要决定跳还是停时调；要在后台线程调。 */
+    public static boolean online() {
+        long t0 = System.currentTimeMillis();
+        boolean ok = false;
+        try {
+            // 域名解析本身没有超时（不处理）。逐个地址试，最多 2 个：IPv6 不通但 IPv4 通，也算有网。
+            InetAddress[] ips = InetAddress.getAllByName("qq.com");
+            for (int i = 0; i < ips.length && i < 2 && !ok; i++) {
+                try (Socket s = new Socket()) {
+                    s.connect(new InetSocketAddress(ips[i], 443), 3000);
+                    ok = true;
+                } catch (IOException ignored) {
+                }
+            }
+        } catch (UnknownHostException ignored) {
+        }
+        L.i("net check " + (ok ? "online" : "offline") + " ms=" + (System.currentTimeMillis() - t0));
+        return ok;
     }
 
     // 一首歌拿地址最多花这么久（含各档重试），超了就当没地址；每次请求的超时也不超过剩下的时间。
