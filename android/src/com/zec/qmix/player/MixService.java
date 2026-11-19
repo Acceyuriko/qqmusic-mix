@@ -106,7 +106,7 @@ public class MixService extends Service {
     final Map<String, Long> reportedAt = new HashMap<>();  // mid -> 上次上报时间，只在主线程用
     int playedMs;        // 这首歌实际播了多久（每 200ms 加一次），到 30 秒上报
     boolean reportedThis;  // 这次播放已经调过上报（长歌 30 秒报过，放完就不再报）
-    int report1000;        // 连续几次上报返回 code 1000（只在 repEx 线程用）
+    volatile int report1000;  // 连续几次上报返回 code 1000（repEx 线程用；续期成功时 fillEx 线程清零）
     public volatile boolean loginBad;  // 连续 3 次 code 1000：登录失效，不再上报，界面提示重新登录
     static final int REPORT_AFTER_MS = 30000;
     static final long REPORT_GAP_MS = 5 * 60 * 1000;
@@ -261,10 +261,38 @@ public class MixService extends Service {
                 notifyUpdate();
             }
         });
+        // 服务启动时看一眼（满足条件才试）。Qq.init 不在 Mixer 构造里，在 loadFavs 里的 Mixer.load；
+        // 这里可能比它先跑：没有 cookie 时 COOKIE 是 null，keyAgeSec 返回 0，不续。靠第一次 refill 开头的 renewCheck 兜底
+        fillEx.execute(this::renewCheck);
         main.postDelayed(saveTick, 2000);
         main.post(endTick);
         registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         main.post(lyricTick);
+    }
+
+    static final long RENEW_KEY_AGE_SEC = 24L * 3600;  // musickey 创建满这么久才续
+    static final long RENEW_GAP_MS = 3600L * 1000;     // 每次尝试（成功或失败）后至少隔这么久
+    long renewTry;  // 上次尝试续期的时间（elapsedRealtime）；0 = 本次进程还没试过
+
+    /**
+     * 登录续期。在 fillEx 上调（服务启动时、refill 开头）。只有登录失效（上报连续 code 1000，
+     * 或取地址见到 result=104003），或 musickey 创建已满 24 小时才试；其余情况（包括刚启动）不试。
+     * 尝试后至少隔 1 小时。成功后 loginBad 清零，新 cookie 的创建时间更新，24 小时后才再试。
+     * synchronized：和 refill 同一把锁，不会两个续期同时跑。
+     */
+    synchronized void renewCheck() {
+        long now = SystemClock.elapsedRealtime();
+        if (renewTry != 0 && now - renewTry < RENEW_GAP_MS) return;
+        if (!(loginBad || Qq.expired) && Qq.keyAgeSec() < RENEW_KEY_AGE_SEC) return;
+        renewTry = now;
+        String why = Qq.renew(sp);
+        if (why == null) {
+            L.i("renew ok");
+            loginBad = false;
+            report1000 = 0;
+        } else {
+            L.i("renew fail " + why);
+        }
     }
 
     /** 上次进程为什么没了（系统记录，API 30+）：只记没记过的，查「恢复」是崩溃还是被系统杀。 */
@@ -317,6 +345,7 @@ public class MixService extends Service {
 
     /** 同一时间只有一个补歌或换歌在跑：refill 和 replaceNoUrl 共用 this 这把锁（网络慢时后来的要等）；avoid 和队列长度拿到锁后才读。 */
     synchronized void refill() {
+        renewCheck();  // 登录续期（有条件才真的试）
         mixer.refreshFavs();  // 每天一次
         if (mixer.netFail) {
             // 上次补歌遇到网络错误：先看有没有网，没网就不补（不然每首歌都等一次超时）

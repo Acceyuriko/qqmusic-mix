@@ -1,6 +1,7 @@
 package com.zec.qmix.net;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 
 import com.zec.qmix.L;
 
@@ -24,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 public class Qq {
 
     static volatile String COOKIE, UIN, SKEY;
+    public static volatile boolean expired;  // 取地址时见过 result=104003（登录失效）；续期成功后清掉
     static volatile int GTK;
     static final String GUID = "10000";
 
@@ -88,7 +90,9 @@ public class Qq {
             } catch (Exception ignored) {
             }
         }
-        if (!ok) {
+        if (ok) {
+            expired = false;  // 新登录有效：旧的「登录失效」标记作废
+        } else {
             COOKIE = c0;
             UIN = u0;
             SKEY = k0;
@@ -108,6 +112,12 @@ public class Qq {
     }
 
     static JSONObject call(String module, String method, JSONObject param, int connectMs, int readMs) throws Exception {
+        return call(module, method, param, connectMs, readMs, null);
+    }
+
+    /** extra = 续期用：带 tmeLoginType 的公参，其他请求传 null。 */
+    static JSONObject call(String module, String method, JSONObject param, int connectMs, int readMs, JSONObject extra)
+            throws Exception {
         JSONObject comm = new JSONObject();
         comm.put("ct", 24);
         comm.put("cv", 4747474);
@@ -121,7 +131,13 @@ public class Qq {
         comm.put("notice", 0);
         comm.put("need_new_code", 1);
         comm.put("authst", SKEY);
+        if (extra != null) comm.put("tmeLoginType", extra.get("tmeLoginType"));
+        return post(comm, "req_0", module, method, param, COOKIE, connectMs, readMs);
+    }
 
+    /** 发一条 musicu.fcg 请求，返回里 key 对应那条的 data。code 不是 0 就抛异常（信息以 "QQ code N" 开头）。 */
+    static JSONObject post(JSONObject comm, String key, String module, String method, JSONObject param, String cookie,
+                           int connectMs, int readMs) throws Exception {
         JSONObject req = new JSONObject();
         req.put("module", module);
         req.put("method", method);
@@ -129,7 +145,7 @@ public class Qq {
 
         JSONObject body = new JSONObject();
         body.put("comm", comm);
-        body.put("req_0", req);
+        body.put(key, req);
 
         HttpURLConnection c = (HttpURLConnection) new URL("https://u.y.qq.com/cgi-bin/musicu.fcg").openConnection();
         c.setRequestMethod("POST");
@@ -137,7 +153,7 @@ public class Qq {
         c.setReadTimeout(readMs);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json");
-        c.setRequestProperty("Cookie", COOKIE);
+        if (cookie != null) c.setRequestProperty("Cookie", cookie);
         c.setRequestProperty("Referer", "https://y.qq.com/");
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36");
 
@@ -153,12 +169,100 @@ public class Qq {
         in.close();
         String s = new String(bo.toByteArray(), StandardCharsets.UTF_8);
 
-        JSONObject r = new JSONObject(s).optJSONObject("req_0");
+        JSONObject r = new JSONObject(s).optJSONObject(key);
         if (r == null || r.optInt("code", -1) != 0) {
             throw new Exception("QQ code " + (r == null ? "none" : r.optInt("code")) + " "
                     + s.substring(0, Math.min(200, s.length())));
         }
         return r.getJSONObject("data");
+    }
+
+    // ---------- 登录令牌和续期 ----------
+
+    /** 授权 code 换登录结果。请求和 y.qq.com/portal/wx_redirect.html 页面里的一样（QQConnectLogin.LoginServer / QQLogin）。失败抛异常。 */
+    public static JSONObject qqLogin(String code) throws Exception {
+        JSONObject comm = new JSONObject();
+        comm.put("g_tk", 5381);
+        comm.put("platform", "yqq");
+        comm.put("ct", 24);
+        comm.put("cv", 0);
+        return post(comm, "req", "QQConnectLogin.LoginServer", "QQLogin", new JSONObject().put("code", code), null, 5000, 20000);
+    }
+
+    /** 登录结果 data -> cookie 串（字段和网页登录存下来的一样）。没有 musickey 返回 null。uin 缺就用 uin0。 */
+    public static String cookieOf(JSONObject d, String uin0) {
+        String k = d.optString("musickey");
+        if (k.isEmpty()) return null;
+        long id = d.optLong("musicid");
+        StringBuilder b = new StringBuilder("uin=").append(id > 0 ? String.valueOf(id) : uin0);
+        b.append("; qm_keyst=").append(k).append("; qqmusic_key=").append(k);
+        // 创建时间：返回里没有就用现在，不然 24 小时的判断永远读不到
+        long made = d.optLong("musickeyCreateTime") > 0 ? d.optLong("musickeyCreateTime") : System.currentTimeMillis() / 1000;
+        b.append("; psrf_musickey_createtime=").append(made);
+        if (d.optLong("expired_at") > 0) b.append("; psrf_access_token_expiresAt=").append(d.optLong("expired_at"));
+        return b.toString();
+    }
+
+    /** musickey 创建到现在多少秒（cookie 里的 psrf_musickey_createtime）；cookie 里没有这一项返回 0（当作不老）。 */
+    public static long keyAgeSec() {
+        String c = COOKIE;
+        try {
+            long t = Long.parseLong(field(c == null ? "" : c, "psrf_musickey_createtime"));
+            return System.currentTimeMillis() / 1000 - t;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    static final String[] TOKEN_KEYS = {"refresh_key", "refresh_token", "access_token", "openid"};
+
+    /** 把登录结果里的令牌存进 SharedPreferences（key "token"）；返回有没有存（至少要有 refresh_token）。新值是空的字段保留旧值。 */
+    public static boolean saveToken(SharedPreferences sp, JSONObject d) {
+        try {
+            JSONObject t = new JSONObject(sp.getString("token", "{}"));
+            for (String k : TOKEN_KEYS) {
+                if (!d.optString(k).isEmpty()) t.put(k, d.getString(k));
+            }
+            if (d.optLong("musicid") > 0) t.put("musicid", d.getLong("musicid"));
+            if (t.optString("refresh_token").isEmpty()) return false;
+            sp.edit().putString("token", t.toString()).commit();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 用存下的令牌续期 musickey（music.login.LoginServer / Login，公参 tmeLoginType=2）。要在后台线程调。
+     * 成功：新 cookie 和令牌写进 SharedPreferences，换上新 cookie，返回 null。
+     * 失败：返回原因类别 "no token" / "net" / "token" / "other"（不含任何凭证）。
+     */
+    public static synchronized String renew(SharedPreferences sp) {
+        try {
+            JSONObject t = new JSONObject(sp.getString("token", "{}"));
+            if (t.optString("refresh_token").isEmpty() || COOKIE == null) return "no token";
+            JSONObject p = new JSONObject();
+            p.put("musicid", t.optLong("musicid", Long.parseLong(UIN)));  // 必须是数字，字符串会返回 10006
+            p.put("musickey", SKEY);
+            for (String k : TOKEN_KEYS) p.put(k, t.optString(k));
+            p.put("appid", 100497308);
+            p.put("deviceName", "Android");
+            p.put("deviceType", "Android");
+            p.put("expired_in", 0);
+            p.put("forceRefreshToken", 0);
+            p.put("onlyNeedAccessToken", 0);
+            JSONObject d = call("music.login.LoginServer", "Login", p, 5000, 20000, new JSONObject().put("tmeLoginType", "2"));
+            String c = cookieOf(d, UIN);
+            if (c == null || !use(c)) return "token";
+            sp.edit().putString("cookie", c).commit();
+            saveToken(sp, d);
+            expired = false;
+            return null;
+        } catch (IOException e) {
+            return "net";
+        } catch (Exception e) {
+            return String.valueOf(e.getMessage()).startsWith("QQ code 1000") ? "token" : "other";
+        }
     }
 
     /** qq.com:443 任一地址能连上就算有网（TCP 连接，最多试 2 个地址，每个 3 秒超时）。只在歌放不了、要决定跳还是停时调；要在后台线程调。 */
@@ -247,7 +351,9 @@ public class Qq {
             JSONObject m0 = mi.getJSONObject(0);
             String purl = m0.optString("purl");
             if (purl.isEmpty()) {
-                L.i("url fail " + mid + " " + prefix + " purl empty result=" + m0.optInt("result", -1));
+                int res = m0.optInt("result", -1);
+                if (res == 104003) expired = true;  // 登录失效：让 MixService 续期
+                L.i("url fail " + mid + " " + prefix + " purl empty result=" + res);
                 return null;
             }
             String u = d.getJSONArray("sip").getString(0) + purl;
