@@ -99,6 +99,10 @@ public class Qq {
     }
 
     public static JSONObject call(String module, String method, JSONObject param) throws Exception {
+        return call(module, method, param, 15000, 20000);
+    }
+
+    static JSONObject call(String module, String method, JSONObject param, int connectMs, int readMs) throws Exception {
         JSONObject comm = new JSONObject();
         comm.put("ct", 24);
         comm.put("cv", 4747474);
@@ -124,8 +128,8 @@ public class Qq {
 
         HttpURLConnection c = (HttpURLConnection) new URL("https://u.y.qq.com/cgi-bin/musicu.fcg").openConnection();
         c.setRequestMethod("POST");
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(20000);
+        c.setConnectTimeout(connectMs);
+        c.setReadTimeout(readMs);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json");
         c.setRequestProperty("Cookie", COOKIE);
@@ -152,37 +156,53 @@ public class Qq {
         return r.getJSONObject("data");
     }
 
+    // 一首歌拿地址最多花这么久（含各档重试），超了就当没地址；每次请求的超时也不超过剩下的时间。
+    // 连接超时是每个 IP 各算一次（v4、v6 都不通时翻倍），所以最坏会超出一点（约 10 秒）。
+    static final int URL_BUDGET_MS = 8000;
+
     public static String url(String mid) throws Exception {
-        String u = one(mid, mid, "M800", ".mp3");
+        long t0 = System.currentTimeMillis();
+        long end = t0 + URL_BUDGET_MS;
+        String u = one(mid, mid, "M800", ".mp3", t0, end);
         if (u != null) return u;
 
         // 有的歌 mid 和媒体文件名不一样，用 media_mid 再试一次。
-        String mm = mediaMid(mid);
+        String mm = mediaMid(mid, end);
         if (!mm.isEmpty() && !mm.equals(mid)) {
-            u = one(mid, mm, "M800", ".mp3");
+            u = one(mid, mm, "M800", ".mp3", t0, end);
             if (u != null) return u;
         }
 
         String f = mm.isEmpty() ? mid : mm;
-        u = one(mid, f, "M500", ".mp3");
+        u = one(mid, f, "M500", ".mp3", t0, end);
         if (u != null) return u;
-        return one(mid, f, "C400", ".m4a");
+        u = one(mid, f, "C400", ".m4a", t0, end);
+        if (u == null) L.i("url none " + mid + " ms=" + (System.currentTimeMillis() - t0));
+        return u;
     }
 
-    static String mediaMid(String mid) {
+    static String mediaMid(String mid, long end) {
+        int left = (int) (end - System.currentTimeMillis());
+        if (left < 500) return "";
         try {
             JSONObject p = new JSONObject();
             p.put("song_type", 0);
             p.put("song_mid", mid);
-            JSONObject d = call("music.pf_song_detail_svr", "get_song_detail_yqq", p);
+            JSONObject d = call("music.pf_song_detail_svr", "get_song_detail_yqq", p, Math.min(3000, left), Math.min(4000, left));
             return d.getJSONObject("track_info").getJSONObject("file").optString("media_mid");
         } catch (Exception e) {
+            L.i("url fail " + mid + " media_mid " + brief(e));
             return "";
         }
     }
 
-    /** 换一档 vkey，并实际探测这个地址能不能下。 */
-    static String one(String mid, String fileMid, String prefix, String ext) {
+    /** 换一档 vkey，并实际探测这个地址能不能下。每档失败都写一行日志（不含 cookie）。 */
+    static String one(String mid, String fileMid, String prefix, String ext, long t0, long end) {
+        int left = (int) (end - System.currentTimeMillis());
+        if (left < 500) {
+            L.i("url fail " + mid + " " + prefix + " budget used up");
+            return null;
+        }
         try {
             JSONObject p = new JSONObject();
             p.put("guid", GUID);
@@ -192,36 +212,53 @@ public class Qq {
             p.put("uin", UIN);
             p.put("loginflag", 1);
             p.put("platform", "20");
-            JSONObject d = call("vkey.GetVkeyServer", "CgiGetVkey", p);
+            JSONObject d = call("vkey.GetVkeyServer", "CgiGetVkey", p, Math.min(3000, left), Math.min(4000, left));
 
             JSONArray mi = d.optJSONArray("midurlinfo");
-            if (mi == null || mi.length() == 0) return null;
-            String purl = mi.getJSONObject(0).optString("purl");
-            if (purl.isEmpty()) return null;
+            if (mi == null || mi.length() == 0) {
+                L.i("url fail " + mid + " " + prefix + " no midurlinfo");
+                return null;
+            }
+            JSONObject m0 = mi.getJSONObject(0);
+            String purl = m0.optString("purl");
+            if (purl.isEmpty()) {
+                L.i("url fail " + mid + " " + prefix + " purl empty result=" + m0.optInt("result", -1));
+                return null;
+            }
             String u = d.getJSONArray("sip").getString(0) + purl;
-            if (!reachable(u)) return null;
-            L.i("url " + mid + " " + fileMid + " " + prefix);
+            String bad = probe(u, Math.min(3000, Math.max(500, (int) (end - System.currentTimeMillis()))));
+            if (bad != null) {
+                L.i("url fail " + mid + " " + prefix + " probe " + bad);
+                return null;
+            }
+            L.i("url " + mid + " " + fileMid + " " + prefix + " ms=" + (System.currentTimeMillis() - t0));
             return u;
         } catch (Exception e) {
+            L.i("url fail " + mid + " " + prefix + " " + brief(e));
             return null;
         }
     }
 
-    /** 只要前 1KB，确认 CDN 真的能下，不整首下。 */
-    static boolean reachable(String u) {
+    static String brief(Exception e) {
+        String s = e.toString();
+        return s.substring(0, Math.min(120, s.length()));
+    }
+
+    /** 只要前 1KB，确认 CDN 真的能下，不整首下。能下返回 null，不能下返回原因。 */
+    static String probe(String u, int ms) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(u).openConnection();
-            c.setConnectTimeout(3000);
-            c.setReadTimeout(3000);
+            c.setConnectTimeout(ms);
+            c.setReadTimeout(ms);
             c.setRequestProperty("Range", "bytes=0-1023");
             int code = c.getResponseCode();
-            if (code != 200 && code != 206) return false;
+            if (code != 200 && code != 206) return "http " + code;
             try (InputStream in = c.getInputStream()) {
-                return in.read(new byte[1024]) > 0;
+                return in.read(new byte[1024]) > 0 ? null : "empty";
             }
         } catch (Exception e) {
-            return false;
+            return e.getClass().getSimpleName();
         } finally {
             if (c != null) c.disconnect();
         }

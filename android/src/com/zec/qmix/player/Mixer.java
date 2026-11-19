@@ -140,7 +140,11 @@ public class Mixer {
 
     /** avoid = 队列里已有的和最近播过的歌；抽到重复的就换一首同类型的。 */
     Track buildOne(List<Track> avoid) throws Exception {
-        String kind = PATTERN[(pos++) % PATTERN.length];
+        return buildOne(PATTERN[(pos++) % PATTERN.length], avoid);
+    }
+
+    /** 指定类型：换掉没地址的歌时用，不动 pos，类型顺序不变。 */
+    Track buildOne(String kind, List<Track> avoid) throws Exception {
         for (int i = 0; i < 6; i++) {
             Track t;
             try {

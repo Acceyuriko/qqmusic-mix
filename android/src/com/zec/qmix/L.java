@@ -23,6 +23,7 @@ public class L {
     static final long MAX_BYTES = 1024 * 1024;
 
     static File file;
+    static boolean hooked;
     // 写文件放到单独线程，不卡主线程；跟进程同生命周期
     static final ExecutorService ex = Executors.newSingleThreadExecutor();
     static final SimpleDateFormat FMT = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
@@ -30,20 +31,30 @@ public class L {
     /** MainActivity / MixService 的 onCreate 里调，先于任何日志。 */
     public static void init(Context c) {
         file = new File(c.getExternalFilesDir(null), "qmix.log");
+        if (hooked) return;
+        hooked = true;
+        // 崩溃时同步写一行（异步写会随进程一起丢），再交给系统原来的处理
+        final Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            write(System.currentTimeMillis(), "CRASH " + t.getName() + " " + Log.getStackTraceString(e));
+            if (old != null) old.uncaughtException(t, e);
+        });
     }
 
     public static void i(String msg) {
         Log.i("qmix", msg);
         long now = System.currentTimeMillis();
-        ex.execute(() -> {
-            try {
-                if (file.length() > MAX_BYTES) file.renameTo(new File(file.getPath() + ".1"));
-                try (FileOutputStream out = new FileOutputStream(file, true)) {
-                    out.write((FMT.format(new Date(now)) + " " + msg + "\n").getBytes(StandardCharsets.UTF_8));
-                }
-            } catch (IOException e) {
-                Log.i("qmix", "log write fail " + e);
+        ex.execute(() -> write(now, msg));
+    }
+
+    static synchronized void write(long now, String msg) {
+        try {
+            if (file.length() > MAX_BYTES) file.renameTo(new File(file.getPath() + ".1"));
+            try (FileOutputStream out = new FileOutputStream(file, true)) {
+                out.write((FMT.format(new Date(now)) + " " + msg + "\n").getBytes(StandardCharsets.UTF_8));
             }
-        });
+        } catch (IOException e) {
+            Log.i("qmix", "log write fail " + e);
+        }
     }
 }

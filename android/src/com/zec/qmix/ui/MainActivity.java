@@ -106,7 +106,7 @@ public class MainActivity extends Activity {
             status.setText("启动中...");
             return;
         }
-        status.setText(s.status);
+        status.setText(s.status.isEmpty() && s.loginBad ? "登录已失效，长按歌名重新登录" : s.status);
 
         Track t = s.cur;
         if (t != null) {

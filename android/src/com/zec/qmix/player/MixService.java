@@ -105,8 +105,11 @@ public class MixService extends Service {
     final Map<String, Long> reportedAt = new HashMap<>();  // mid -> 上次上报时间，只在主线程用
     int playedMs;        // 这首歌实际播了多久（每 200ms 加一次），到 30 秒上报
     boolean reportedThis;  // 这次播放已经调过上报（长歌 30 秒报过，放完就不再报）
+    int report1000;        // 连续几次上报返回 code 1000（只在 repEx 线程用）
+    public volatile boolean loginBad;  // 连续 3 次 code 1000：登录失效，不再上报，界面提示重新登录
     static final int REPORT_AFTER_MS = 30000;
     static final long REPORT_GAP_MS = 5 * 60 * 1000;
+    static final int LOGIN_BAD_AFTER = 3;
     File audioDir;
     AudioAnalyzer analyzer;
 
@@ -177,6 +180,8 @@ public class MixService extends Service {
     public void onCreate() {
         super.onCreate();
         L.init(this);
+        L.i("service create pid=" + android.os.Process.myPid());
+        logExitReasons();
         sp = getSharedPreferences("qmix", 0);
         inst = this;
         audioDir = new File(getFilesDir(), "audio");
@@ -212,6 +217,8 @@ public class MixService extends Service {
             prefetch();
         });
         player.setOnCompletionListener(mp -> {
+            // 尾裁剪已经切歌（next 里 ready=false）时，文件又刚好放完：不要再切一次，不然新歌被跳过
+            if (!ready) return;
             endMs = 0;  // 先清掉，免得 endTick 在 next() 生效前再切一次
             why = "播完";
             report(cur);
@@ -234,13 +241,15 @@ public class MixService extends Service {
             @Override public void onSkipToPrevious() { prev(); }
             @Override public void onSeekTo(long pos) { seekTo((int) pos); }
         });
+        // 先读存档并写好 metadata，再激活 session：车机一连上就能读到歌名，不会是 Not Provided
+        mixer = new Mixer(this);
+        final boolean restored = restore();
+        updateSession();
         session.setActive(true);
 
         startForeground(1, buildNotification());
 
-        mixer = new Mixer(this);
         ex.execute(() -> {
-            boolean restored = restore();
             if (restored) notifyUpdate();
             if (!loadFavs()) return;
             if (restored) {
@@ -256,6 +265,23 @@ public class MixService extends Service {
         main.post(endTick);
         registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         main.post(lyricTick);
+    }
+
+    /** 上次进程为什么没了（系统记录，API 30+）：只记没记过的，查「恢复」是崩溃还是被系统杀。 */
+    void logExitReasons() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        SharedPreferences ps = getSharedPreferences("qmix", 0);
+        long seen = ps.getLong("exitSeen", 0);
+        long max = seen;
+        java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US);
+        for (android.app.ApplicationExitInfo i : ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE))
+                .getHistoricalProcessExitReasons(null, 0, 5)) {
+            if (i.getTimestamp() <= seen) continue;
+            max = Math.max(max, i.getTimestamp());
+            L.i("last exit " + f.format(new java.util.Date(i.getTimestamp())) + " reason=" + i.getReason()
+                    + " status=" + i.getStatus() + " importance=" + i.getImportance() + " " + i.getDescription());
+        }
+        if (max > seen) ps.edit().putLong("exitSeen", max).apply();
     }
 
     // ---------- 歌单 ----------
@@ -296,6 +322,13 @@ public class MixService extends Service {
         }
         synchronized (queue) {
             queue.addAll(add);
+            showQueue();
+        }
+    }
+
+    /** 队列变了：更新 cur、up、status。 */
+    void showQueue() {
+        synchronized (queue) {
             if (queue.isEmpty()) {
                 status = loaded ? "没歌了" : loadErr;
                 return;
@@ -310,7 +343,8 @@ public class MixService extends Service {
         playFirst(0);
     }
 
-    void playFirst(int seek) {
+    /** 返回 true = 已开始准备这首；false = 没歌可放，或这首没地址已排了跳过（next(true)）。 */
+    boolean playFirst(int seek) {
         Track t;
         synchronized (queue) {
             t = queue.isEmpty() ? null : queue.get(0);
@@ -321,7 +355,7 @@ public class MixService extends Service {
             playing = false;  // 没歌可放，显示「播放」、状态 PAUSED
             main.post(() -> player.reset());  // 停掉上一首，不然它会接着放完
             notifyUpdate();
-            return;
+            return false;
         }
         ready = false;
         loading = true;
@@ -344,7 +378,7 @@ public class MixService extends Service {
             status = "播放失败";
             why = "失败跳过";
             next(true);
-            return;
+            return false;
         }
         final String src = hit ? local.getPath() : ft.url;
         L.i((hit ? "play local " : "play stream ") + ft.mid);
@@ -371,6 +405,7 @@ public class MixService extends Service {
                 next(true);
             }
         });
+        return true;
     }
 
     // ---------- 歌词 ----------
@@ -518,8 +553,15 @@ public class MixService extends Service {
             File part = new File(audioDir, mid + ".part");
             HttpURLConnection c = null;
             try {
+                long t0 = SystemClock.elapsedRealtime();
                 String u = url0.isEmpty() ? Qq.url(mid) : url0;
-                if (u == null) throw new Exception("no url");
+                if (u == null) {
+                    // 服务器很快答「没有」才是这首没地址；拖到超时是网络不好，换歌也没用
+                    if (SystemClock.elapsedRealtime() - t0 > 4000) throw new Exception("no url (slow)");
+                    L.i("cache no url " + mid + " -> replace");
+                    replaceNoUrl(mid);
+                    return;
+                }
                 c = (HttpURLConnection) new URL(u).openConnection();
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(20000);
@@ -544,9 +586,39 @@ public class MixService extends Service {
         });
     }
 
+    /** 预下载发现队里第 2 首没地址：换成同类型的另一首（避开队里和最近 19 首），队列还是 7 首、类型顺序不变。 */
+    void replaceNoUrl(String mid) {
+        ex.execute(() -> {
+            Track bad;
+            List<Track> avoid;
+            synchronized (queue) {
+                if (queue.size() < 2 || !queue.get(1).mid.equals(mid)) return;  // 已经切走了
+                bad = queue.get(1);
+                avoid = new ArrayList<>(queue);
+            }
+            avoid.addAll(stack.subList(Math.max(0, stack.size() - (NO_REPEAT - 1)), stack.size()));
+            Track n = null;
+            try {
+                n = mixer.buildOne(bad.kind, avoid);
+            } catch (Exception ignored) {
+            }
+            if (n == null) {
+                L.i("replace fail " + mid);  // 留着它，轮到时放不了会快速跳过
+                return;
+            }
+            synchronized (queue) {
+                queue.set(1, n);  // 队列只在 ex 线程改，这期间它还在第 2 位
+                showQueue();
+            }
+            L.i("replace " + mid + " -> " + n.mid + " " + n.kind);
+            prefetch();
+            save();
+        });
+    }
+
     // ---------- 状态存取 ----------
 
-    /** 读上次存的状态。数据坏了或拿不到当前歌的播放地址，就清掉，返回 false。 */
+    /** 读上次存的状态（不联网，主线程调）。数据坏了就清掉，返回 false。 */
     boolean restore() {
         String raw = sp.getString("state", "");
         if (raw.isEmpty()) return false;
@@ -579,20 +651,8 @@ public class MixService extends Service {
             return false;
         }
 
-        // 当前歌有本地缓存就不用换地址（断网也能恢复）；没缓存才要拿到地址
-        if (!new File(audioDir, list.get(0).mid).exists()) {
-            String u = null;
-            try {
-                Qq.init(this);
-                u = Qq.url(list.get(0).mid);
-            } catch (Exception ignored) {
-            }
-            if (u == null) {
-                dropSaved();
-                return false;
-            }
-            list.get(0).url = u;
-        }
+        // 不在这里换地址：开机联网很慢，期间 cur 是空的，车机读到的是 Not Provided；
+        // 也不能因为暂时拿不到地址就丢掉存档。点播放时 playFirst 会自己换地址。
         synchronized (queue) {
             queue.addAll(list);
             cur = queue.get(0);
@@ -663,8 +723,10 @@ public class MixService extends Service {
                 Track t = queue.remove(0);
                 if (!failed) stack.add(t);
             }
-            refill();
-            playFirst();
+            // 先放再补歌：补歌要连着调很多次网络，可能很慢，不能让下一首等它
+            if (queue.isEmpty()) refill();
+            else showQueue();
+            if (playFirst(0)) refill();
             save();
         });
     }
@@ -830,6 +892,12 @@ public class MixService extends Service {
                 mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cover);
             }
             session.setMetadata(mb.build());
+        } else {
+            // 还没有歌时也要给车机非空的标题，不然显示 Not Provided
+            session.setMetadata(new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, "串串")
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, status.isEmpty() ? "加载中..." : status)
+                    .build());
         }
     }
 
@@ -884,6 +952,10 @@ public class MixService extends Service {
             return;
         }
         reportedThis = true;
+        if (loginBad) {
+            L.i("report skip " + t.mid + " login bad");
+            return;
+        }
         if (t.id.isEmpty() || t.albumId.isEmpty() || t.id.equals("0") || t.albumId.equals("0")) {
             L.i("report skip " + t.mid + " no id");
             return;
@@ -898,15 +970,25 @@ public class MixService extends Service {
         repEx.execute(() -> {
             try {
                 Qq.report(t.id, t.albumId);
+                report1000 = 0;
                 L.i("report ok " + t.mid + " id=" + t.id + " album=" + t.albumId);
             } catch (Exception e) {
                 L.i("report fail " + t.mid + " " + e.getMessage());
+                if (String.valueOf(e.getMessage()).startsWith("QQ code 1000")) {
+                    if (++report1000 >= LOGIN_BAD_AFTER) {
+                        loginBad = true;
+                        L.i("report off: code 1000 x" + report1000 + ", login expired");
+                    }
+                } else {
+                    report1000 = 0;
+                }
             }
         });
     }
 
     @Override
     public void onDestroy() {
+        L.i("service destroy");
         writeState();
         main.removeCallbacksAndMessages(null);
         inst = null;
