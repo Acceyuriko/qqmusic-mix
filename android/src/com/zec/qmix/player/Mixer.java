@@ -167,6 +167,12 @@ public class Mixer {
         return null;
     }
 
+    void addHistory(String mid) {
+        history.remove(mid);
+        history.add(0, mid);
+        sp.edit().putString("history", new JSONArray(history).toString()).apply();
+    }
+
     /** avoid = 队列里已有的和最近播过的歌；抽到重复的就换一首同类型的。 */
     synchronized Track buildOne(List<Track> avoid) throws Exception {
         int k = pos;
@@ -209,14 +215,15 @@ public class Mixer {
                     netFail = true;
                     throw new IOException("url slow");
                 }
+                // 有网、还是没地址：当作这首歌的问题。收藏歌也记进 history，权重变最小，不会一直抽到它
+                if ("fav".equals(kind) && Qq.online()) {
+                    addHistory(t.mid);
+                    L.i("history add nourl " + t.mid);
+                }
                 continue;
             }
 
-            if ("fav".equals(kind)) {
-                history.remove(t.mid);
-                history.add(0, t.mid);
-                sp.edit().putString("history", new JSONArray(history).toString()).apply();
-            }
+            if ("fav".equals(kind)) addHistory(t.mid);
             t.url = u;
             t.kind = kind;
             L.i("refill add " + kind + " " + t.mid + " " + t.name);
