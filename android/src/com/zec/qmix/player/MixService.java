@@ -96,6 +96,7 @@ public class MixService extends Service {
     SharedPreferences sp;
     public volatile Bitmap cover;
     public volatile String coverKey = "";
+    String coverMissKey = "";  // 已经写过「封面缺失」日志的歌（主线程用）
 
     final ExecutorService ex = Executors.newSingleThreadExecutor();
     final ExecutorService imgEx = Executors.newSingleThreadExecutor();
@@ -166,7 +167,7 @@ public class MixService extends Service {
     final BroadcastReceiver noisy = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             L.i("audio becoming noisy -> pause");
-            pause();
+            pause("noisy");
         }
     };
 
@@ -235,8 +236,8 @@ public class MixService extends Service {
 
         session = new MediaSession(this, "qmix");
         session.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { resume(); }
-            @Override public void onPause() { pause(); }
+            @Override public void onPlay() { resume("session " + who()); }
+            @Override public void onPause() { pause("session " + who()); }
             @Override public void onSkipToNext() { next(); }
             @Override public void onSkipToPrevious() { prev(); }
             @Override public void onSeekTo(long pos) { seekTo((int) pos); }
@@ -885,7 +886,18 @@ public class MixService extends Service {
 
     // ---------- 播放控制 ----------
 
-    void resume() {
+    /** 谁在控制我（媒体按键 / 车机 / 系统界面的包名），只在 MediaSession 回调里有效；日志用。 */
+    String who() {
+        if (Build.VERSION.SDK_INT < 28) return "";
+        try {
+            return "pkg=" + session.getCurrentControllerInfo().getPackageName();
+        } catch (IllegalStateException e) {  // 不在回调里调会抛；日志辅助不能影响暂停/继续
+            return "";
+        }
+    }
+
+    void resume(String by) {
+        L.i("resume why=" + by);
         if (!ready) {
             if (cur == null && loaded) return;
             offlineStop = false;
@@ -911,7 +923,8 @@ public class MixService extends Service {
         });
     }
 
-    void pause() {
+    void pause(String by) {
+        L.i("pause why=" + by);
         main.post(() -> {
             playing = false;  // 加载中也记下，加载完不开播
             if (ready) {
@@ -924,9 +937,9 @@ public class MixService extends Service {
         });
     }
 
-    public void toggle() {
-        if (playing) pause();
-        else resume();
+    public void toggle(String by) {
+        if (playing) pause(by);
+        else resume(by);
     }
 
     public int position() {
@@ -1022,6 +1035,9 @@ public class MixService extends Service {
             if (d > 0) mb.putLong(MediaMetadata.METADATA_KEY_DURATION, d);  // 车机进度条要用
             if (cover != null) {
                 mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cover);
+            } else if (!t.mid.equals(coverMissKey)) {
+                coverMissKey = t.mid;  // 同一首只写一次，不然每次歌词换行都写
+                L.i("cover missing at update " + t.mid);
             }
             session.setMetadata(mb.build());
         } else {
@@ -1040,12 +1056,23 @@ public class MixService extends Service {
         if (key.equals(coverKey)) return;
         coverKey = key;
         cover = null;
-        if (t.cover.isEmpty()) return;
+        if (t.cover.isEmpty()) {
+            L.i("cover none " + key);
+            return;
+        }
         final String u = t.cover;
+        final long queued = SystemClock.elapsedRealtime();
         imgEx.execute(() -> {
+            long t0 = SystemClock.elapsedRealtime();
+            long wait = t0 - queued;  // 在 imgEx 里排了多久（前面有下载卡住时会很大）
+            L.i("cover start " + key + " wait=" + wait);
             try (InputStream in = (InputStream) new URL(u).openStream()) {
                 Bitmap bm = BitmapFactory.decodeStream(in);
-                if (bm == null) return;
+                if (bm == null) {
+                    L.i("cover fail " + key + " decode ms=" + (SystemClock.elapsedRealtime() - t0));
+                    return;
+                }
+                L.i("cover ok " + key + " ms=" + (SystemClock.elapsedRealtime() - t0));
                 // 检查 key 和写 cover 都在主线程做，中间切歌也不会写进旧图
                 main.post(() -> {
                     if (!key.equals(coverKey)) return;
@@ -1054,7 +1081,8 @@ public class MixService extends Service {
                     ((NotificationManager) getSystemService(NOTIFICATION_SERVICE))
                             .notify(1, buildNotification());
                 });
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                L.i("cover fail " + key + " " + e.getClass().getSimpleName() + " ms=" + (SystemClock.elapsedRealtime() - t0));
             }
         });
     }
@@ -1064,7 +1092,7 @@ public class MixService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String a = intent == null ? null : intent.getAction();
-        if (ACT_TOGGLE.equals(a)) toggle();
+        if (ACT_TOGGLE.equals(a)) toggle("notif");
         else if (ACT_NEXT.equals(a)) next();
         else if (ACT_PREV.equals(a)) prev();
         notifyUpdate();

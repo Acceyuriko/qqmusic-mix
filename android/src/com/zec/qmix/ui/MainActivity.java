@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
         upBox = findViewById(R.id.up);
 
         findViewById(R.id.play).setOnClickListener(v -> {
-            if (MixService.inst != null) MixService.inst.toggle();
+            if (MixService.inst != null) MixService.inst.toggle("ui");
         });
         findViewById(R.id.next).setOnClickListener(v -> {
             if (MixService.inst != null) MixService.inst.next();
