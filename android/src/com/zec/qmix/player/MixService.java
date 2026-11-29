@@ -16,7 +16,6 @@ import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
-import android.media.audiofx.DynamicsProcessing;
 import android.os.Build;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -45,6 +44,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -73,22 +73,11 @@ public class MixService extends Service {
     volatile int pos0;   // 恢复出来的进度，没 prepare 时给界面用
     volatile int dur0;   // 恢复出来的时长，没 prepare 时给界面用
     int pendSeek;        // prepare 完成后先跳到这
-    double[] pendLevel;  // 这首歌的分析结果 {start, end, loudness}，没有就是 null
+    double[] pendLevel;  // 这首歌的分析结果 {start, end}，没有就是 null
     int endMs;           // 播到这里就切下一首，0 = 不管
-    DynamicsProcessing dp;  // 提升音量用：输入增益 + 限幅器（API 28+）
     long[] lrcT;         // 当前歌每行歌词的时间（毫秒），没歌词是 null
     String[] lrcL;       // 每行歌词的文字，和 lrcT 一一对应
     int lrcIdx = -1;     // 当前显示的是第几行，-1 = 还没唱到 / 没歌词
-
-    // 响度目标（我们的测量值，约等于 -11 LUFS）；增益夹在 [MAX_CUT_DB, MAX_BOOST_DB]
-    static final double TARGET_DB = -13.5;
-    static final double MAX_BOOST_DB = 6;
-    static final double MAX_CUT_DB = -12;
-    // 提升时的限幅器（参考 Spotify 大声档）：-1 dBFS 开始压，attack 5ms，release 100ms
-    static final float LIMIT_DB = -1f;
-    static final float LIMIT_ATTACK_MS = 5f;
-    static final float LIMIT_RELEASE_MS = 100f;
-    static final float LIMIT_RATIO = 10f;
 
     MediaPlayer player;
     MediaSession session;
@@ -101,6 +90,8 @@ public class MixService extends Service {
     final ExecutorService ex = Executors.newSingleThreadExecutor();
     final ExecutorService imgEx = Executors.newSingleThreadExecutor();
     final ExecutorService dlEx = Executors.newSingleThreadExecutor();  // 预下载，同一时间只下一首
+    final ExecutorService playEx = Executors.newCachedThreadPool();  // 要播的歌没有 m4a 时，下载 + 处理在这里等
+    final Map<String, Object> locks = new ConcurrentHashMap<>();  // 每首歌一把锁：预取和播放不会同时处理同一首
     final ExecutorService lrcEx = Executors.newSingleThreadExecutor();  // 拿歌词
     final ExecutorService repEx = Executors.newSingleThreadExecutor();  // 上报最近播放
     final ExecutorService fillEx = Executors.newSingleThreadExecutor();  // 补歌、换歌：网络慢时要等很久，不能挡住 ex 上的切歌
@@ -227,9 +218,9 @@ public class MixService extends Service {
             next(false);
         });
         player.setOnErrorListener((mp, what, extra) -> {
-            // 坏的缓存文件删掉，下次重新下载。播的是流时这个文件不存在，delete 无副作用。
+            // 坏的缓存文件删掉，下次重新下载、处理
             Track t = cur;
-            if (t != null) new File(audioDir, t.mid).delete();
+            if (t != null) new File(audioDir, t.mid + ".m4a").delete();
             playFailed();
             return true;
         });
@@ -413,60 +404,48 @@ public class MixService extends Service {
         pos0 = seek;
         if (seek == 0) dur0 = 0;
         final Track ft = t;
-        // 本地有缓存就直接播文件，不用再换地址
-        final File local = new File(audioDir, ft.mid);
-        final boolean hit = local.exists();
-        if (!hit && ft.url.isEmpty()) {
-            String u = null;
+        final File m4a = new File(audioDir, ft.mid + ".m4a");
+        if (m4a.exists()) {
+            startPlayer(ft, m4a, seek);
+            return true;
+        }
+        // 没有 m4a 就不播：等下载（旧 mp3 缓存不用下载）加处理做完。失败按「放不了」处理。
+        L.i("play wait m4a " + ft.mid);
+        main.post(() -> player.reset());  // 要等很久，旧歌不能一直响
+        playEx.execute(() -> {
+            if (seq != s0) return;  // 等之前用户已经切歌：不做了
             try {
-                u = Qq.url(ft.mid);
-            } catch (Exception ignored) {
+                ensureM4a(ft.mid, ft.url);
+            } catch (Exception e) {
+                L.i("play prepare fail " + ft.mid + " " + e);
+                if (seq == s0) playFailed();
+                return;
             }
-            if (u != null) ft.url = u;
-        }
-        boolean off = !hit && ft.url.isEmpty() && !Qq.online();
-        if (seq != s0) return false;  // 检查期间用户已经切歌：这次作废
-        if (off) {
-            stopOffline();
-            return false;
-        }
-        if (!hit && ft.url.isEmpty()) {
-            L.i("play fail " + ft.mid);
-            status = "播放失败";
-            why = "失败跳过";
-            next(true);
-            return false;
-        }
-        final String src = hit ? local.getPath() : ft.url;
-        L.i((hit ? "play local " : "play stream ") + ft.mid);
+            if (seq == s0) startPlayer(ft, m4a, seek);
+        });
+        return true;
+    }
+
+    /** 有 m4a 了，开始准备播放。ex / playEx 线程调。 */
+    void startPlayer(Track ft, File m4a, int at) {
+        L.i("用已处理文件 " + ft.mid);
         L.i("play why=" + why + " " + ft.mid + " " + ft.name + " - " + ft.singer);  // 播放记录
-        if (hit) analyzer.analyze(ft.mid);
-        final double[] lv = hit ? levelOf(ft.mid, local) : null;
-        final int at = seek;
+        final double[] lv = levelOf(ft.mid);
         main.post(() -> {
             try {
                 pendSeek = at;
                 pendLevel = lv;
                 loadLyric(ft.mid);
                 endMs = 0;
-                if (dp != null) {
-                    dp.release();
-                    dp = null;
-                }
                 player.reset();
-                player.setDataSource(src);
+                player.setDataSource(m4a.getPath());
                 player.prepareAsync();
-                // 丢包型断网时播放器会一直等（实测 3 分钟没报错）：流 15 秒还没准备好就当放不了
-                if (!hit) main.postDelayed(() -> {
-                    if (seq == s0 && cur == ft && loading && !ready) playFailed();
-                }, 15000);
             } catch (Exception e) {
                 status = "播放失败";
                 why = "失败跳过";
                 next(true);
             }
         });
-        return true;
     }
 
     // ---------- 歌词 ----------
@@ -521,63 +500,26 @@ public class MixService extends Service {
 
     // ---------- 掐头去尾、音量均衡 ----------
 
-    /** 读分析结果。文件大小对不上、fail、start >= end、响度不是有限数，都当没有。 */
-    double[] levelOf(String mid, File f) {
-        String[] v = getSharedPreferences("analyze", 0).getString(mid, "").split(",");
-        if (v.length != 4 || !v[3].equals(String.valueOf(f.length()))) return null;
-        try {
-            double start = Double.parseDouble(v[0]);
-            double end = Double.parseDouble(v[1]);
-            double loud = Double.parseDouble(v[2]);
-            if (start >= end || Double.isNaN(loud) || Double.isInfinite(loud)) return null;
-            return new double[]{start, end, loud};
-        } catch (NumberFormatException e) {
-            return null;
-        }
+    /** 读分析结果 {start, end}（毫秒）。没有或 start >= end 就当没有。 */
+    double[] levelOf(String mid) {
+        String[] v = getSharedPreferences("analyze2", 0).getString(mid, "").split(",");
+        if (v.length != 3) return null;
+        double start = Double.parseDouble(v[0]);
+        double end = Double.parseDouble(v[1]);
+        return start < end ? new double[]{start, end} : null;
     }
 
-    /** prepare 完成后调：从头播时跳过开头静音，设好结束点和音量。 */
+    /** prepare 完成后调：从头播时跳过开头静音，设好结束点。音量已经算进 m4a 里了。 */
     void applyLevel(MediaPlayer mp, boolean resumed) {
         String mid = cur == null ? "" : cur.mid;
         double[] lv = pendLevel;
         if (lv == null) {
-            mp.setVolume(1f, 1f);
             L.i("level " + mid + " none");
             return;
         }
         if (!resumed && lv[0] > 0) mp.seekTo((int) lv[0]);
         endMs = (int) lv[1];
-        double gainDb = Math.max(MAX_CUT_DB, Math.min(MAX_BOOST_DB, TARGET_DB - lv[2]));
-        String how;
-        if (gainDb > 0 && Build.VERSION.SDK_INT < 28) {
-            // DynamicsProcessing 要 API 28；更老的系统只降不升
-            mp.setVolume(1f, 1f);
-            how = "no boost (API " + Build.VERSION.SDK_INT + ")";
-        } else if (gainDb > 0) {
-            mp.setVolume(1f, 1f);
-            try {
-                DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
-                        DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
-                        false, 0, false, 0, false, 0, true).build();
-                dp = new DynamicsProcessing(0, mp.getAudioSessionId(), cfg);
-                dp.setInputGainAllChannelsTo((float) gainDb);
-                dp.setLimiterAllChannelsTo(new DynamicsProcessing.Limiter(true, true, 0,
-                        LIMIT_ATTACK_MS, LIMIT_RELEASE_MS, LIMIT_RATIO, LIMIT_DB, 0f));
-                dp.setEnabled(true);
-                how = "DynamicsProcessing inGain=" + String.format(java.util.Locale.US, "%.1f", gainDb) + "dB limiter="
-                        + LIMIT_DB + "dB/" + LIMIT_ATTACK_MS + "ms/" + LIMIT_RELEASE_MS + "ms";
-            } catch (RuntimeException e) {
-                // 设备不支持或资源不够时构造会抛，不加增益照常播
-                L.i("level " + mid + " dynamics fail " + e);
-                how = "no gain";
-            }
-        } else {
-            float vol = (float) Math.pow(10, gainDb / 20);
-            mp.setVolume(vol, vol);
-            how = "setVolume " + String.format(java.util.Locale.US, "%.3f", vol);
-        }
-        L.i("level " + mid + " start=" + (resumed ? "skip(resume)" : String.valueOf((int) lv[0]))
-                + " end=" + endMs + " loud=" + lv[2] + " gainDb=" + String.format(java.util.Locale.US, "%.1f", gainDb) + " " + how);
+        L.i("level " + mid + " start=" + (resumed ? "skip(resume)" : String.valueOf((int) lv[0])) + " end=" + endMs);
     }
 
     // ---------- 本地缓存 ----------
@@ -592,7 +534,7 @@ public class MixService extends Service {
         }
     }
 
-    /** 后台下载队列里的下一首。已有文件、空间不足、拿不到地址都直接跳过。 */
+    /** 后台预取队列里的下一首：下载、处理成 m4a、删 mp3。已有 m4a、空间不足都直接跳过；没地址就换一首。 */
     void prefetch() {
         Track t;
         synchronized (queue) {
@@ -602,57 +544,84 @@ public class MixService extends Service {
         final String mid = t.mid;
         final String url0 = t.url;
         dlEx.execute(() -> {
-            File f = new File(audioDir, mid);
-            if (f.exists()) {
-                analyzer.analyze(mid);  // 已缓存但可能还没分析，轮到前算好；分析过的会自己跳过
-                return;
-            }
+            if (new File(audioDir, mid + ".m4a").exists()) return;
             if (audioDir.getUsableSpace() < MIN_FREE) {
                 L.i("cache skip low space " + mid);
                 return;
             }
-            File part = new File(audioDir, mid + ".part");
-            HttpURLConnection c = null;
             try {
-                long t0 = SystemClock.elapsedRealtime();
-                String u = url0.isEmpty() ? Qq.url(mid) : url0;
-                if (u == null) {
-                    // 服务器很快答「没有」才是这首没地址；拖到超时是网络不好，换歌也没用
-                    if (SystemClock.elapsedRealtime() - t0 > 4000) throw new Exception("no url (slow)");
-                    if (!Qq.online()) throw new Exception("no url (offline)");
-                    L.i("cache no url " + mid + " -> replace");
-                    replaceNoUrl(mid);
-                    return;
-                }
-                c = (HttpURLConnection) new URL(u).openConnection();
-                c.setConnectTimeout(15000);
-                c.setReadTimeout(20000);
-                if (c.getResponseCode() != 200) throw new Exception("http " + c.getResponseCode());
-                try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
-                    byte[] b = new byte[64 * 1024];
-                    int n;
-                    while ((n = in.read(b)) > 0) {
-                        if (Thread.currentThread().isInterrupted()) throw new Exception("stop");
-                        out.write(b, 0, n);
-                    }
-                }
-                if (!part.renameTo(f)) throw new Exception("rename");
-                L.i("cache saved " + mid + " " + f.length());
-                analyzer.analyze(mid);
+                ensureM4a(mid, url0);
+            } catch (NoUrl e) {
+                L.i("cache no url " + mid + " -> replace");
+                replaceNoUrl(mid);
             } catch (Exception e) {
-                part.delete();
                 L.i("cache fail " + mid + " " + e);
-            } finally {
-                if (c != null) c.disconnect();
             }
         });
     }
 
+    static class NoUrl extends Exception {
+    }
+
+    /**
+     * 保证有 <mid>.m4a（阻塞，同一首同时只做一次）：没有 mp3 先下载（旧 mp3 缓存直接用），
+     * 处理成 m4a，然后删 mp3。失败抛异常，不留半个文件。
+     */
+    void ensureM4a(String mid, String url0) throws Exception {
+        File m4a = new File(audioDir, mid + ".m4a");
+        File f = new File(audioDir, mid);
+        synchronized (locks.computeIfAbsent(mid, k -> new Object())) {
+            if (m4a.exists()) return;
+            if (!f.exists()) download(mid, url0, f);
+            try {
+                analyzer.process(mid);
+            } catch (Exception e) {
+                f.delete();  // 多半是坏文件；留着只会每次都失败，删了下次重新下载
+                throw e;
+            }
+            f.delete();
+            L.i("cache m4a " + mid + " " + m4a.length());
+        }
+    }
+
+    /** 下载 mp3 到 f（先写 .part 再改名）。 */
+    void download(String mid, String url0, File f) throws Exception {
+        File part = new File(audioDir, mid + ".part");
+        HttpURLConnection c = null;
+        try {
+            long t0 = SystemClock.elapsedRealtime();
+            String u = url0.isEmpty() ? Qq.url(mid) : url0;
+            if (u == null) {
+                // 服务器很快答「没有」才是这首没地址；拖到超时是网络不好，换歌也没用
+                if (SystemClock.elapsedRealtime() - t0 > 4000) throw new Exception("no url (slow)");
+                if (!Qq.online()) throw new Exception("no url (offline)");
+                throw new NoUrl();
+            }
+            c = (HttpURLConnection) new URL(u).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            if (c.getResponseCode() != 200) throw new Exception("http " + c.getResponseCode());
+            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+                byte[] b = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(b)) > 0) {
+                    if (Thread.currentThread().isInterrupted()) throw new Exception("stop");
+                    out.write(b, 0, n);
+                }
+            }
+            if (!part.renameTo(f)) throw new Exception("rename");
+            L.i("cache saved " + mid + " " + f.length());
+        } finally {
+            part.delete();
+            if (c != null) c.disconnect();
+        }
+    }
+
     static final String OFFLINE = "网络不通，联网后按播放重试";
-    volatile int seq;  // next/prev/重新加载时加 1，让旧的失败检查和旧的 15 秒定时器作废
+    volatile int seq;  // next/prev/重新加载时加 1，让旧的失败检查和等 m4a 的旧任务作废
     volatile boolean offlineStop;  // 断网停下后为 true：补歌结束的 showQueue 不能把提示清掉
 
-    /** 这首放不了（播放器出错，或流 15 秒还没准备好）：有网就跳过，没网停在这首。 */
+    /** 这首放不了（播放器出错，或等 m4a 失败：下载或处理出错）：有网就跳过，没网停在这首。 */
     void playFailed() {
         why = "失败跳过";
         // 同 next()：马上标成换歌中（出错后的 player 不能再读进度）
@@ -1150,6 +1119,7 @@ public class MixService extends Service {
     public void onDestroy() {
         L.i("service destroy");
         writeState(true);
+        seq++;  // 让还在跑的等 m4a 任务被中断后不再调 playFailed（ex 已关）
         main.removeCallbacksAndMessages(null);
         inst = null;
         try { player.release(); } catch (Exception ignored) { }
@@ -1159,9 +1129,8 @@ public class MixService extends Service {
         lrcEx.shutdownNow();
         repEx.shutdownNow();
         dlEx.shutdownNow();
+        playEx.shutdownNow();
         fillEx.shutdownNow();
-        analyzer.stop();
-        if (dp != null) dp.release();
         unregisterReceiver(noisy);
         super.onDestroy();
     }
