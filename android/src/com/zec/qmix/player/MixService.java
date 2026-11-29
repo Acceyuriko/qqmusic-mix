@@ -73,8 +73,7 @@ public class MixService extends Service {
     volatile int pos0;   // 恢复出来的进度，没 prepare 时给界面用
     volatile int dur0;   // 恢复出来的时长，没 prepare 时给界面用
     int pendSeek;        // prepare 完成后先跳到这
-    double[] pendLevel;  // 这首歌的分析结果 {start, end}，没有就是 null
-    int endMs;           // 播到这里就切下一首，0 = 不管
+    int trimStart;       // 这首歌的 m4a 裁掉的开头（毫秒）：歌词时间 = 播放位置 + trimStart（主线程用）
     long[] lrcT;         // 当前歌每行歌词的时间（毫秒），没歌词是 null
     String[] lrcL;       // 每行歌词的文字，和 lrcT 一一对应
     int lrcIdx = -1;     // 当前显示的是第几行，-1 = 还没唱到 / 没歌词
@@ -111,23 +110,12 @@ public class MixService extends Service {
     static final long MIN_FREE = 500L * 1024 * 1024;
     final Handler main = new Handler(Looper.getMainLooper());
 
-    // 每 200ms 看一次是否到了尾静音
+    // 每 200ms 数一次实际播放时间，满 30 秒上报
     final Runnable endTick = new Runnable() {
         @Override public void run() {
             if (ready && playing) {
                 playedMs += 200;
                 if (playedMs == REPORT_AFTER_MS) report(cur);
-            }
-            if (ready && playing && endMs > 0) {
-                int p = player.getCurrentPosition();
-                if (p >= endMs) {
-                    L.i("trim end " + (cur == null ? "" : cur.mid) + " pos=" + p + " end=" + endMs);
-                    endMs = 0;
-                    player.pause();  // 先停，不然放到文件真结尾时 onCompletion 会再切一次
-                    why = "结尾裁剪";
-                    report(cur);
-                    next(false);
-                }
             }
             main.postDelayed(this, 200);
         }
@@ -141,12 +129,12 @@ public class MixService extends Service {
         @Override public void run() {
             if (ready && lrcT != null) {
                 int p = player.getCurrentPosition();
-                long q = p + LYRIC_AHEAD_MS;
+                long q = p + trimStart + LYRIC_AHEAD_MS;
                 int i = lrcT.length - 1;
                 while (i >= 0 && lrcT[i] > q) i--;
                 if (i != lrcIdx) {
                     lrcIdx = i;
-                    if (i >= 0) L.i("lyric " + cur.mid + " line=" + i + " t=" + lrcT[i] + " pos=" + p + " " + lrcL[i]);
+                    if (i >= 0) L.i("lyric " + cur.mid + " line=" + i + " t=" + lrcT[i] + " pos=" + p + " start=" + trimStart + " " + lrcL[i]);
                     updateSession();
                 }
             }
@@ -180,7 +168,7 @@ public class MixService extends Service {
         audioDir = new File(getFilesDir(), "audio");
         audioDir.mkdirs();
         dlEx.execute(this::dropExpired);
-        analyzer = new AudioAnalyzer(this, audioDir);
+        analyzer = new AudioAnalyzer(audioDir);
 
         NotificationChannel ch = new NotificationChannel(CH, "播放", NotificationManager.IMPORTANCE_LOW);
         ch.setShowBadge(false);
@@ -193,14 +181,12 @@ public class MixService extends Service {
                 .build());
         player.setOnPreparedListener(mp -> {
             ready = true;
-            boolean resumed = pendSeek > 0;
             if (pendSeek > 0) {
                 mp.seekTo(pendSeek);
                 pendSeek = 0;
             } else {
                 writeState(true);
             }
-            applyLevel(mp, resumed);
             playedMs = 0;
             reportedThis = false;
             loading = false;
@@ -210,9 +196,8 @@ public class MixService extends Service {
             prefetch();
         });
         player.setOnCompletionListener(mp -> {
-            // 尾裁剪已经切歌（next 里 ready=false）时，文件又刚好放完：不要再切一次，不然新歌被跳过
+            // 已经在切歌（next 里 ready=false）时，旧歌又刚好放完：不要再切一次，不然新歌被跳过
             if (!ready) return;
-            endMs = 0;  // 先清掉，免得 endTick 在 next() 生效前再切一次
             why = "播完";
             report(cur);
             next(false);
@@ -430,13 +415,13 @@ public class MixService extends Service {
     void startPlayer(Track ft, File m4a, int at) {
         L.i("用已处理文件 " + ft.mid);
         L.i("play why=" + why + " " + ft.mid + " " + ft.name + " - " + ft.singer);  // 播放记录
-        final double[] lv = levelOf(ft.mid);
+        final int start = AudioAnalyzer.startOf(m4a);
+        L.i("start " + ft.mid + " " + start);
         main.post(() -> {
             try {
                 pendSeek = at;
-                pendLevel = lv;
+                trimStart = start;
                 loadLyric(ft.mid);
-                endMs = 0;
                 player.reset();
                 player.setDataSource(m4a.getPath());
                 player.prepareAsync();
@@ -496,30 +481,6 @@ public class MixService extends Service {
                 lrcIdx = -1;
             });
         });
-    }
-
-    // ---------- 掐头去尾、音量均衡 ----------
-
-    /** 读分析结果 {start, end}（毫秒）。没有或 start >= end 就当没有。 */
-    double[] levelOf(String mid) {
-        String[] v = getSharedPreferences("analyze2", 0).getString(mid, "").split(",");
-        if (v.length != 3) return null;
-        double start = Double.parseDouble(v[0]);
-        double end = Double.parseDouble(v[1]);
-        return start < end ? new double[]{start, end} : null;
-    }
-
-    /** prepare 完成后调：从头播时跳过开头静音，设好结束点。音量已经算进 m4a 里了。 */
-    void applyLevel(MediaPlayer mp, boolean resumed) {
-        String mid = cur == null ? "" : cur.mid;
-        double[] lv = pendLevel;
-        if (lv == null) {
-            L.i("level " + mid + " none");
-            return;
-        }
-        if (!resumed && lv[0] > 0) mp.seekTo((int) lv[0]);
-        endMs = (int) lv[1];
-        L.i("level " + mid + " start=" + (resumed ? "skip(resume)" : String.valueOf((int) lv[0])) + " end=" + endMs);
     }
 
     // ---------- 本地缓存 ----------

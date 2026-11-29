@@ -1,7 +1,5 @@
 package com.zec.qmix.player;
 
-import android.content.Context;
-import android.content.SharedPreferences;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
@@ -11,6 +9,9 @@ import android.media.MediaMuxer;
 import com.zec.qmix.L;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.ShortBuffer;
@@ -21,7 +22,7 @@ import java.util.Locale;
 
 /**
  * 把缓存的 mp3 处理成 m4a：量首尾静音和响度（K 加权），算增益，逐样本乘增益，再编成 AAC 256k。
- * 首尾静音和响度存 SharedPreferences "analyze2"，key 是 mid，值 "start,end,loudness"（毫秒，m4a 的时间轴）。
+ * m4a 只含 [start, end] 之间的样本，文件末尾追加 16 字节 free 盒子记下 start（歌词时间 = 播放位置 + start）。
  * 在调用线程上同步做，线程被 interrupt 就中止。
  */
 public class AudioAnalyzer {
@@ -30,29 +31,26 @@ public class AudioAnalyzer {
     static final int WIN_MS = 20;
     static final int PRE_MS = 150;   // 起点往前收
     static final int POST_MS = 300;  // 终点往后放
-    static final double LOUD_TOP = 0.3;  // 取最响的 30% 窗口算响度
+    static final double LOUD_PCT = 0.90;  // 整首响度 = 3 秒响度的第 90 百分位
+    static final double GATE_DB = -72.5;  // 3 秒响度低于这个（约 -70 LUFS）的窗口不参与百分位
+    static final int LUFS_WIN = 3000 / WIN_MS;
 
-    // 响度目标（K 加权最响 30% 窗口）；整首增益夹在 [MAX_CUT_DB, MAX_BOOST_DB]
-    static final double TARGET_DB = -10.6;
+    // 响度目标；整首增益夹在 [MAX_CUT_DB, MAX_BOOST_DB]
+    static final double TARGET_DB = -11.7;
     static final double MAX_BOOST_DB = 6;
     static final double MAX_CUT_DB = -12;
-    // 每 3 秒响度（LUFS）超过 MAX_LUFS 的地方往下压，最多压 MAX_DUCK_DB，增益变化不超过 SLOPE_DB_S
-    static final double MAX_LUFS = -9.0;
-    static final double MAX_DUCK_DB = 6;
-    static final double SLOPE_DB_S = 1.5;
-    static final double LUFS_OFFSET = 2.56;  // 每窗口 K 加权均方（各声道平均）换成 LUFS 要加的值，立体声实测
-    static final int LUFS_WIN = 3000 / WIN_MS;
     // 软削波：超过 KNEE 的样本平滑压到 CEIL 以下（满幅 = 1）。留这么多余量是因为 AAC 编码会让真峰值
     // 比采样峰值高 1 到 3 dB（在削平的歌上最明显），要保证编码后真峰值不超过 0 dBFS
     static final double KNEE = 0.531;  // -5.5 dBFS
     static final double CEIL = 0.668;  // -3.5 dBFS
     static final int BITRATE = 256000;
+    // 文件末尾的 free 盒子：大小 16、类型 free、魔数、start（毫秒，大端 int）
+    static final int FREE = 0x66726565;
+    static final int MAGIC = 0x514D5853;  // "QMXS"
 
-    final SharedPreferences sp;
     final File dir;
 
-    AudioAnalyzer(Context c, File dir) {
-        sp = c.getSharedPreferences("analyze2", 0);
+    AudioAnalyzer(File dir) {
         this.dir = dir;
     }
 
@@ -61,7 +59,7 @@ public class AudioAnalyzer {
         return Math.max(MAX_CUT_DB, Math.min(MAX_BOOST_DB, TARGET_DB - loud));
     }
 
-    /** 处理 dir/<mid>（mp3）成 dir/<mid>.m4a，并存首尾静音和响度。不删 mp3。失败抛异常，不留半个文件。 */
+    /** 处理 dir/<mid>（mp3）成 dir/<mid>.m4a：去掉首尾静音，整首乘同一个增益。不删 mp3。失败抛异常，不留半个文件。 */
     void process(String mid) throws Exception {
         File f = new File(dir, mid);
         File out = new File(dir, mid + ".m4a");
@@ -71,15 +69,31 @@ public class AudioAnalyzer {
             double[] ms = measure(f);
             double loud = loudOf(ms);
             double gA = gainDb(loud);
-            sp.edit().putString(mid, summary(f, ms, loud)).apply();
+            int[] se = span(f, ms);
             long t1 = System.currentTimeMillis();
-            double[] curve = curveDb(ms, gA);
-            encode(f, part, ms.length, curve);
+            encode(f, part, se[0], se[1], gA);
+            try (FileOutputStream o = new FileOutputStream(part, true)) {
+                o.write(ByteBuffer.allocate(16).putInt(16).putInt(FREE).putInt(MAGIC).putInt(se[0]).array());
+            }
             if (!part.renameTo(out)) throw new Exception("rename");
-            L.i("process done " + mid + " " + sp.getString(mid, "") + " gainDb=" + String.format(Locale.US, "%.1f", gA)
+            L.i("process done " + mid + " start=" + se[0] + " end=" + se[1] + " loud=" + String.format(Locale.US, "%.1f", loud)
+                    + " gainDb=" + String.format(Locale.US, "%.1f", gA)
                     + " measureMs=" + (t1 - t0) + " encodeMs=" + (System.currentTimeMillis() - t1) + " size=" + out.length());
         } finally {
             part.delete();
+        }
+    }
+
+    /** m4a 末尾 free 盒子里的 start（毫秒）。魔数不对（不是我们写的）按 0。 */
+    static int startOf(File m4a) {
+        try (RandomAccessFile r = new RandomAccessFile(m4a, "r")) {
+            byte[] b = new byte[16];
+            r.seek(r.length() - 16);
+            r.readFully(b);
+            ByteBuffer bb = ByteBuffer.wrap(b);
+            return bb.getInt() == 16 && bb.getInt() == FREE && bb.getInt() == MAGIC ? bb.getInt() : 0;
+        } catch (IOException e) {
+            return 0;
         }
     }
 
@@ -212,18 +226,25 @@ public class AudioAnalyzer {
         return r;
     }
 
-    /** 高于 -45 dBFS 的窗口里，最响的 30% 的平均响度（dB）。 */
+    /** 整首响度（dB）：每个窗口为中心的 3 秒响度里，第 90 百分位（低于 GATE_DB 的不算）。 */
     static double loudOf(double[] ms) throws Exception {
-        double th = Math.pow(10, SILENCE_DB / 10);
-        double[] p = Arrays.stream(ms).filter(x -> x > th).sorted().toArray();
-        if (p.length == 0) throw new Exception("all silent");
-        int n = Math.max(1, (int) (p.length * LOUD_TOP));
-        double sum = 0;
-        for (int i = p.length - n; i < p.length; i++) sum += p[i];
-        return 10 * Math.log10(sum / n);
+        int n = ms.length;
+        double[] cs = new double[n + 1];
+        for (int i = 0; i < n; i++) cs[i + 1] = cs[i] + ms[i];
+        double[] v = new double[n];
+        int k = 0;
+        for (int i = 0; i < n; i++) {
+            int a = Math.max(0, i - LUFS_WIN / 2), b = Math.min(n, i + LUFS_WIN / 2 + 1);
+            double db = 10 * Math.log10((cs[b] - cs[a]) / (b - a));
+            if (db > GATE_DB) v[k++] = db;
+        }
+        if (k == 0) throw new Exception("all silent");
+        Arrays.sort(v, 0, k);
+        return v[Math.min(k - 1, (int) (k * LOUD_PCT))];
     }
 
-    static String summary(File f, double[] ms, double loud) {
+    /** 首尾静音：{start, end}（毫秒）。高于 -45 dBFS 的第一个和最后一个 20ms 窗口，起点往前收 150ms，终点往后放 300ms。 */
+    static int[] span(File f, double[] ms) throws Exception {
         double th = Math.pow(10, SILENCE_DB / 10);
         int first = -1, last = -1;
         for (int i = 0; i < ms.length; i++) {
@@ -231,84 +252,45 @@ public class AudioAnalyzer {
             if (first < 0) first = i;
             last = i;
         }
+        if (first < 0) throw new Exception("all silent");
         int total = ms.length * WIN_MS;
         int rawStart = first * WIN_MS;
         int rawEnd = (last + 1) * WIN_MS;
-        int start = Math.max(0, rawStart - PRE_MS);
-        int end = Math.min(total, rawEnd + POST_MS);
         L.i("analyze raw " + f.getName() + " start=" + rawStart + " end=" + rawEnd + " total=" + total);
-        return start + "," + end + "," + String.format(Locale.US, "%.1f", loud);
+        return new int[]{Math.max(0, rawStart - PRE_MS), Math.min(total, rawEnd + POST_MS)};
     }
 
-    /**
-     * 每个 20ms 窗口一个增益（dB，含整首增益 gA）：以窗口为中心的 3 秒响度超过 MAX_LUFS 才往下压，
-     * 前后各限一次变化速度再取较小值，所以压之前就开始渐变。
-     */
-    static double[] curveDb(double[] ms, double gA) {
-        int n = ms.length;
-        double[] cs = new double[n + 1];
-        for (int i = 0; i < n; i++) cs[i + 1] = cs[i] + ms[i];
-        double[] t = new double[n];
-        for (int i = 0; i < n; i++) {
-            int a = Math.max(0, i - LUFS_WIN / 2), b = Math.min(n, i + LUFS_WIN / 2 + 1);
-            double lufs = 10 * Math.log10((cs[b] - cs[a]) / (b - a)) + LUFS_OFFSET + gA;
-            t[i] = lufs > MAX_LUFS ? Math.max(MAX_LUFS - lufs, -MAX_DUCK_DB) : 0;
-        }
-        double step = SLOPE_DB_S * WIN_MS / 1000;
-        double[] fw = new double[n], g = new double[n];
-        double v = 0;
-        for (int i = 0; i < n; i++) fw[i] = v = Math.max(v - step, Math.min(v + step, t[i]));
-        v = 0;
-        for (int i = n - 1; i >= 0; i--) {
-            v = Math.max(v - step, Math.min(v + step, t[i]));
-            g[i] = gA + Math.min(fw[i], v);
-        }
-        return g;
-    }
-
-    /** 再解码一遍，逐样本乘增益（相邻窗口中心之间线性插值）、软削波，边解码边编成 AAC 写进 out（m4a）。 */
-    static void encode(File in, File out, int wins, double[] curve) throws Exception {
-        double[] lin = new double[wins];
-        double slope = 0, min = 0;
-        for (int i = 0; i < wins; i++) {
-            lin[i] = Math.pow(10, curve[i] / 20);
-            min = Math.min(min, curve[i]);
-            if (i > 0) slope = Math.max(slope, Math.abs(curve[i] - curve[i - 1]));
-        }
+    /** 再解码一遍，只留 [start, end] 毫秒之间的样本，整首乘同一个增益、软削波，边解码边编成 AAC 写进 out（m4a）。 */
+    static void encode(File in, File out, int start, int end, double gainDb) throws Exception {
+        double g = Math.pow(10, gainDb / 20);
         Aac[] aac = new Aac[1];
-        long[] pos = new long[1];  // 已处理的样本数（各声道合计）
+        long[] pos = new long[1];  // 已读的样本数（各声道合计）
         long[] clip = new long[1];
         try {
             decode(in, (s, rate, ch) -> {
                 if (aac[0] == null) aac[0] = new Aac(out, rate, ch);
-                int wf = rate * WIN_MS / 1000;  // 每窗口帧数
+                long from = (long) start * rate / 1000, to = (long) end * rate / 1000;  // 帧
                 short[] o = new short[s.remaining()];
-                double g = 0;
-                for (int i = 0; i < o.length; i++, pos[0]++) {
-                    if (pos[0] % ch == 0) {
-                        double u = ((pos[0] / ch) + 0.5) / wf - 0.5;
-                        int i0 = (int) Math.floor(u);
-                        double fr = u - i0;
-                        g = lin[Math.max(0, Math.min(wins - 1, i0))] * (1 - fr)
-                                + lin[Math.max(0, Math.min(wins - 1, i0 + 1))] * fr;
-                    }
+                int n = 0;
+                while (s.hasRemaining()) {
+                    long frame = pos[0]++ / ch;
                     double x = s.get() / 32768.0 * g;
+                    if (frame < from || frame >= to) continue;
                     double ax = Math.abs(x);
                     if (ax > KNEE) {
                         clip[0]++;
                         ax = KNEE + (CEIL - KNEE) * Math.tanh((ax - KNEE) / (CEIL - KNEE));
                         x = Math.copySign(ax, x);
                     }
-                    o[i] = (short) Math.max(-32768, Math.min(32767, Math.round(x * 32768)));
+                    o[n++] = (short) Math.max(-32768, Math.min(32767, Math.round(x * 32768)));
                 }
-                aac[0].write(o);
+                aac[0].write(Arrays.copyOf(o, n));
             });
             aac[0].finish();
         } finally {
             if (aac[0] != null) aac[0].close();
         }
-        L.i("process curve minDb=" + String.format(Locale.US, "%.2f", min) + " maxSlopeDbPerS="
-                + String.format(Locale.US, "%.2f", slope * 1000 / WIN_MS) + " softClipped=" + clip[0]);
+        L.i("process softClipped=" + clip[0]);
     }
 
     /** PCM 编成 AAC LC，写 m4a。 */
