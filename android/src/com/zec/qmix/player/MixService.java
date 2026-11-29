@@ -193,7 +193,6 @@ public class MixService extends Service {
             status = "";  // 「加载中...」等提示到真正能播时才清
             if (playing) mp.start();  // 加载中点了暂停就不开播
             notifyUpdate();
-            prefetch();
         });
         player.setOnCompletionListener(mp -> {
             // 已经在切歌（next 里 ready=false）时，旧歌又刚好放完：不要再切一次，不然新歌被跳过
@@ -232,6 +231,7 @@ public class MixService extends Service {
             if (restored) {
                 status = "";  // 等用户点播放；清掉 loadFavs 的「加载中...」
                 notifyUpdate();
+                prefetch();  // 不等点播放：恢复出来的队列马上在后台处理（要等 loadFavs 之后，取地址要用 cookie）
             } else {
                 refill();
                 save();
@@ -350,6 +350,7 @@ public class MixService extends Service {
             queue.addAll(add);
             showQueue();
         }
+        prefetch();  // 新补进来的歌（和还没处理好的）排进预取
     }
 
     /** 队列变了：更新 cur、up、status。 */
@@ -361,7 +362,7 @@ public class MixService extends Service {
             }
             cur = queue.get(0);
             up = new ArrayList<>(queue.subList(1, Math.min(6, queue.size())));
-            if (!offlineStop) status = "";  // 断网停下的提示留着，按播放/下一首才清
+            if (!offlineStop && !status.equals(PROCESSING)) status = "";  // 断网停下的提示留着，按播放/下一首才清；「正在处理…」等开播才清
         }
     }
 
@@ -396,7 +397,13 @@ public class MixService extends Service {
         }
         // 没有 m4a 就不播：等下载（旧 mp3 缓存不用下载）加处理做完。失败按「放不了」处理。
         L.i("play wait m4a " + ft.mid);
-        main.post(() -> player.reset());  // 要等很久，旧歌不能一直响
+        status = PROCESSING;
+        notifyUpdate();
+        main.post(() -> {
+            if (inst != MixService.this) return;  // 服务已销毁（或已重启成新实例），这个 player 已释放
+            player.reset();  // 要等很久，旧歌不能一直响
+        });
+        if (playEx.isShutdown()) return false;  // 服务正在销毁，不再排任务
         playEx.execute(() -> {
             if (seq != s0) return;  // 等之前用户已经切歌：不做了
             try {
@@ -495,30 +502,50 @@ public class MixService extends Service {
         }
     }
 
-    /** 后台预取队列里的下一首：下载、处理成 m4a、删 mp3。已有 m4a、空间不足都直接跳过；没地址就换一首。 */
+    /**
+     * 后台预取队列里每一首：下载、处理成 m4a、删 mp3。按队列顺序（队首是当前歌）排进单线程 dlEx。
+     * 任务开头再看一次这首还在不在队列里（用户切歌后旧任务作废）；已有 m4a、空间不足都直接跳过；没地址就换一首。
+     */
     void prefetch() {
-        Track t;
+        if (dlEx.isShutdown()) return;  // 服务销毁时 refill 还在 fillEx 里跑，dlEx 已关
+        List<Track> list;
         synchronized (queue) {
-            t = queue.size() < 2 ? null : queue.get(1);
+            list = new ArrayList<>(queue);
         }
-        if (t == null) return;
-        final String mid = t.mid;
-        final String url0 = t.url;
-        dlEx.execute(() -> {
-            if (new File(audioDir, mid + ".m4a").exists()) return;
-            if (audioDir.getUsableSpace() < MIN_FREE) {
-                L.i("cache skip low space " + mid);
-                return;
-            }
-            try {
-                ensureM4a(mid, url0);
-            } catch (NoUrl e) {
-                L.i("cache no url " + mid + " -> replace");
-                replaceNoUrl(mid);
-            } catch (Exception e) {
-                L.i("cache fail " + mid + " " + e);
-            }
-        });
+        for (Track t : list) {
+            final String mid = t.mid;
+            final String url0 = t.url;
+            dlEx.execute(() -> {
+                if (new File(audioDir, mid + ".m4a").exists()) return;
+                if (indexOf(mid) < 0) {
+                    L.i("prefetch skip not in queue " + mid);
+                    return;
+                }
+                if (audioDir.getUsableSpace() < MIN_FREE) {
+                    L.i("cache skip low space " + mid);
+                    return;
+                }
+                long t0 = SystemClock.elapsedRealtime();
+                L.i("prefetch start " + mid);
+                try {
+                    ensureM4a(mid, url0);
+                    L.i("prefetch done " + mid + " " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                } catch (NoUrl e) {
+                    L.i("cache no url " + mid + " -> replace");
+                    replaceNoUrl(mid);
+                } catch (Exception e) {
+                    L.i("cache fail " + mid + " " + e);
+                }
+            });
+        }
+    }
+
+    /** mid 在队列里的位置，不在返回 -1。 */
+    int indexOf(String mid) {
+        synchronized (queue) {
+            for (int i = 0; i < queue.size(); i++) if (queue.get(i).mid.equals(mid)) return i;
+        }
+        return -1;
     }
 
     static class NoUrl extends Exception {
@@ -578,6 +605,7 @@ public class MixService extends Service {
         }
     }
 
+    static final String PROCESSING = "正在处理…";
     static final String OFFLINE = "网络不通，联网后按播放重试";
     volatile int seq;  // next/prev/重新加载时加 1，让旧的失败检查和等 m4a 的旧任务作废
     volatile boolean offlineStop;  // 断网停下后为 true：补歌结束的 showQueue 不能把提示清掉
@@ -610,13 +638,14 @@ public class MixService extends Service {
         notifyUpdate();
     }
 
-    /** 预下载发现队里第 2 首没地址：换成同类型的另一首（避开队里和最近 19 首），队列还是 7 首、类型顺序不变。 */
+    /** 预下载发现队里某首（不是队首）没地址：换成同类型的另一首（避开队里和最近 19 首），队列长度、类型顺序不变。队首没地址由播放流程跳过。 */
     void replaceNoUrl(String mid) {
         fillEx.execute(() -> {
             Track bad;
             synchronized (queue) {
-                if (queue.size() < 2 || !queue.get(1).mid.equals(mid)) return;  // 已经切走了
-                bad = queue.get(1);
+                int i = indexOf(mid);
+                if (i < 1) return;  // 已经切走了，或是队首
+                bad = queue.get(i);
             }
             Track n = null;
             synchronized (MixService.this) {  // 和 refill 同一把锁：不会同时补歌和换歌
@@ -631,8 +660,9 @@ public class MixService extends Service {
                 return;
             }
             synchronized (queue) {
-                if (queue.size() < 2 || queue.get(1) != bad) return;  // 补歌期间用户切歌了
-                queue.set(1, n);
+                int i = queue.indexOf(bad);
+                if (i < 1) return;  // 补歌期间用户切歌了
+                queue.set(i, n);
                 showQueue();
             }
             L.i("replace " + mid + " -> " + n.mid + " " + n.kind);
@@ -840,7 +870,11 @@ public class MixService extends Service {
                 why = "恢复";
                 ex.execute(() -> {
                     // 开机没网时歌单没加载，按播放再试；队列空（断网时被放空）要补；队列里还有歌（恢复出来的）就先放，不等补满
-                    if ((loaded || loadFavs()) && queue.isEmpty()) refill();
+                    if (!loaded) loadFavs();
+                    if (loaded) {
+                        if (queue.isEmpty()) refill();
+                        prefetch();  // 断网停下或开机没网、现在联网了：整队开始预取（已有 m4a 的开头就返回）
+                    }
                     playFirst(at);
                 });
             }
