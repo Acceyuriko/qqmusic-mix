@@ -12,3 +12,6 @@ android/qmix.jks
 android/build/
 logs/
 *.log
+
+# 本机的 Claude Code 权限规则
+.claude/settings.local.json
