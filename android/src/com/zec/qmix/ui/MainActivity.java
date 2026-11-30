@@ -34,6 +34,7 @@ public class MainActivity extends Activity {
 
     final Handler h = new Handler(Looper.getMainLooper());
     boolean dragging;
+    boolean stuckLogged;
     String shownMid = "";
     String shownUp = "";
 
@@ -81,8 +82,16 @@ public class MainActivity extends Activity {
         });
         if (!Qq.init(this)) startActivity(new Intent(this, CookieActivity.class));
 
-        startForegroundService(new Intent(this, MixService.class));
         h.post(tick);
+    }
+
+    // 每次回到前台都启动服务：服务不存在就拉起（onCreate 里会 startForeground）；已存在只走 onStartCommand。
+    // 不用 startForegroundService：服务被降级后仍活着，再调它会要求服务再 startForeground，否则崩溃。
+    @Override
+    protected void onStart() {
+        super.onStart();
+        L.i("activity onStart inst=" + (MixService.inst == null ? "null" : "ok"));
+        startService(new Intent(this, MixService.class));
     }
 
     final Runnable tick = new Runnable() {
@@ -100,9 +109,12 @@ public class MainActivity extends Activity {
     void render() {
         MixService s = MixService.inst;
         if (s == null) {
+            if (!stuckLogged) L.i("activity render: inst=null");
+            stuckLogged = true;
             status.setText("启动中...");
             return;
         }
+        stuckLogged = false;
         status.setText(s.status.isEmpty() && s.loginBad ? "登录已失效，长按歌名重新登录" : s.status);
 
         Track t = s.cur;

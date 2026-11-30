@@ -6,6 +6,8 @@
 
 开发机是 Mac（Apple Silicon）。不要用用户手机调试。调试设备是 SDK 自带模拟器，AVD 名 `qmix`（android-34 google_apis arm64-v8a）。
 
+构建前要有本机文件 `android/qmix.keypass`（只写一行 `qmix.jks` 的密码，已在 `.gitignore`，不进 git）。没有这个文件，`build.sh` 会报错退出。
+
 ```bash
 ADB=~/Library/Android/sdk/platform-tools/adb
 

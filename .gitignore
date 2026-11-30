@@ -4,6 +4,7 @@ cookie.txt
 
 # 签名密钥只留本机，绝不进 git（仓库可能转 public）
 android/qmix.jks
+android/qmix.keypass
 
 # 领导工作目录（工单、调研、截图）
 .dsh/

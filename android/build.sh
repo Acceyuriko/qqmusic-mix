@@ -9,6 +9,14 @@ SDK="$HOME/Library/Android/sdk"
 BT="$SDK/build-tools/34.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 OUT="$ROOT/build"
+KEYPASS="$ROOT/qmix.keypass"
+
+if [ ! -f "$KEYPASS" ]; then
+    echo "缺少签名密码文件 $KEYPASS" >&2
+    echo "请新建这个文件，里面只写一行 qmix.jks 的密码。文件不进 git。" >&2
+    exit 1
+fi
+PASS="$(head -n 1 "$KEYPASS")"
 
 export JAVA_HOME="$JDK"
 export PATH="$JDK/bin:$BT:$PATH"
@@ -51,7 +59,7 @@ d8 --lib "$AJAR" --min-api 34 --output "$OUT/dex" @"$OUT/classes.txt"
 (cd "$OUT/dex" && zip -q "$OUT/base.apk" classes.dex)
 
 echo "[7/7] 签名"
-apksigner sign --ks "$ROOT/qmix.jks" --ks-pass pass:qmix123 \
-    --key-pass pass:qmix123 --out "$OUT/qmix.apk" "$OUT/base.apk"
+apksigner sign --ks "$ROOT/qmix.jks" --ks-pass "pass:$PASS" \
+    --key-pass "pass:$PASS" --out "$OUT/qmix.apk" "$OUT/base.apk"
 
 ls -l "$OUT/qmix.apk"

@@ -7,6 +7,12 @@ $SDK  = "C:\Users\zec_i\apps\android-sdk"
 $BT   = "$SDK\build-tools\34.0.0"
 $AJAR = "$SDK\platforms\android-34\android.jar"
 $OUT  = "$ROOT\build"
+$KEYPASS = "$ROOT\qmix.keypass"
+
+if (-not (Test-Path $KEYPASS)) {
+    throw "缺少签名密码文件 $KEYPASS。请新建这个文件，里面只写一行 qmix.jks 的密码。文件不进 git。"
+}
+$PASS = (Get-Content $KEYPASS -Raw).Trim()
 
 $env:JAVA_HOME = $JDK
 $env:PATH = "$JDK\bin;$BT;$env:PATH"
@@ -65,11 +71,11 @@ Write-Host "[7/7] 签名"
 if (-not (Test-Path "$ROOT\qmix.jks")) {
     & "$JDK\bin\keytool.exe" -genkeypair -keystore "$ROOT\qmix.jks" -alias qmix `
         -keyalg RSA -keysize 2048 -validity 10000 `
-        -storepass qmix123 -keypass qmix123 `
+        -storepass $PASS -keypass $PASS `
         -dname "CN=Acceyuriko, O=Acceyuriko, C=CN" 2>&1 | Out-Null
 }
-& "$BT\apksigner.bat" sign --ks "$ROOT\qmix.jks" --ks-pass pass:qmix123 `
-    --key-pass pass:qmix123 --out "$OUT\qmix.apk" "$OUT\base.apk"
+& "$BT\apksigner.bat" sign --ks "$ROOT\qmix.jks" --ks-pass pass:$PASS `
+    --key-pass pass:$PASS --out "$OUT\qmix.apk" "$OUT\base.apk"
 if ($LASTEXITCODE -ne 0) { throw "签名失败" }
 
 Get-Item "$OUT\qmix.apk" | Select-Object Name, @{n = 'KB'; e = { [math]::Round($_.Length / 1KB, 1) } } | Format-Table -AutoSize | Out-String | Write-Host
