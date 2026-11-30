@@ -50,7 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw "javac 失败" }
 
 Write-Host "[6/7] 转 dex 并打包"
 $cls = @(Get-ChildItem -Recurse "$OUT\classes" -Filter *.class | ForEach-Object { $_.FullName })
-& "$BT\d8.bat" --lib $AJAR --min-api 26 --output "$OUT\dex" $cls
+& "$BT\d8.bat" --lib $AJAR --min-api 34 --output "$OUT\dex" $cls
 if ($LASTEXITCODE -ne 0) { throw "d8 失败" }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem

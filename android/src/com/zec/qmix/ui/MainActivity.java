@@ -2,7 +2,6 @@ package com.zec.qmix.ui;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -73,9 +72,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
-        }
+        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
 
         // 长按歌名进 cookie 页；两处都读不到 cookie 就直接打开
         name.setOnLongClickListener(v -> {

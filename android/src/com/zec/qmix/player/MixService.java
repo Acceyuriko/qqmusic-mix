@@ -13,10 +13,11 @@ import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
-import android.os.Build;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Handler;
@@ -275,9 +276,8 @@ public class MixService extends Service {
         }
     }
 
-    /** 上次进程为什么没了（系统记录，API 30+）：只记没记过的，查「恢复」是崩溃还是被系统杀。 */
+    /** 上次进程为什么没了（系统记录）：只记没记过的，查「恢复」是崩溃还是被系统杀。 */
     void logExitReasons() {
-        if (Build.VERSION.SDK_INT < 30) return;
         SharedPreferences ps = getSharedPreferences("qmix", 0);
         long seen = ps.getLong("exitSeen", 0);
         long max = seen;
@@ -869,7 +869,6 @@ public class MixService extends Service {
 
     /** 谁在控制我（媒体按键 / 车机 / 系统界面的包名），只在 MediaSession 回调里有效；日志用。 */
     String who() {
-        if (Build.VERSION.SDK_INT < 28) return "";
         try {
             return "pkg=" + session.getCurrentControllerInfo().getPackageName();
         } catch (IllegalStateException e) {  // 不在回调里调会抛；日志辅助不能影响暂停/继续
@@ -990,8 +989,56 @@ public class MixService extends Service {
         return b.build();
     }
 
+    // 等待提示音：状态行是「正在处理…」就循环放一声叮（程序生成，不用文件），状态变了就停。只在主线程读写 ding。
+    static final int DING_RATE = 44100;
+    static final double DING_HZ = 880;
+    static final double DING_PEAK = 0.2;  // 峰值约 0.18（-14.9 dBFS，包络让实际峰值略低于 0.2）：歌的真峰值约 -3.5 dBFS，叮声小得多，只是背景提示
+    AudioTrack ding;
+
+    /** 1 秒一个循环：前 0.25 秒是一声叮（5 ms 起音，指数衰减，最后 10 ms 收到 0），后面是静音。 */
+    static short[] dingPcm() {
+        short[] pcm = new short[DING_RATE];
+        for (int i = 0; i < DING_RATE / 4; i++) {
+            double t = (double) i / DING_RATE;
+            double env = Math.min(1, t / 0.005) * Math.exp(-t / 0.05) * Math.min(1, (0.25 - t) / 0.01);
+            pcm[i] = (short) (DING_PEAK * 32767 * env * Math.sin(2 * Math.PI * DING_HZ * t));
+        }
+        return pcm;
+    }
+
+    void dingSync() {
+        boolean on = status.equals(PROCESSING) && playing && inst == this;  // 暂停时不响；inst 为空 = 服务已销毁
+        if (on == (ding != null)) return;
+        if (!on) {
+            ding.release();
+            ding = null;
+            L.i("ding stop");
+            return;
+        }
+        short[] pcm = dingPcm();
+        // 不申请音频焦点（和 MediaPlayer 一样），不碰 MediaSession；USAGE_MEDIA 让音量跟媒体音量走
+        ding = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(DING_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build())
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(pcm.length * 2)
+                .build();
+        ding.write(pcm, 0, pcm.length);
+        ding.setLoopPoints(0, pcm.length, -1);
+        ding.play();
+        L.i("ding start");
+    }
+
     void notifyUpdate() {
         main.post(() -> {
+            dingSync();
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             nm.notify(1, buildNotification());
             updateSession();
@@ -1138,6 +1185,7 @@ public class MixService extends Service {
         seq++;  // 让还在跑的等 m4a 任务被中断后不再调 playFailed（ex 已关）
         main.removeCallbacksAndMessages(null);
         inst = null;
+        dingSync();  // inst 空了：停掉叮声
         try { player.release(); } catch (Exception ignored) { }
         session.release();
         ex.shutdownNow();

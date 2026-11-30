@@ -47,7 +47,7 @@ javac -encoding UTF-8 -nowarn -source 8 -target 8 -classpath "$AJAR" -d "$OUT/cl
 
 echo "[6/7] 转 dex 并打包"
 find "$OUT/classes" -name '*.class' > "$OUT/classes.txt"
-d8 --lib "$AJAR" --min-api 26 --output "$OUT/dex" @"$OUT/classes.txt"
+d8 --lib "$AJAR" --min-api 34 --output "$OUT/dex" @"$OUT/classes.txt"
 (cd "$OUT/dex" && zip -q "$OUT/base.apk" classes.dex)
 
 echo "[7/7] 签名"
