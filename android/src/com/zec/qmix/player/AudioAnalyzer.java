@@ -15,9 +15,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.ShortBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Locale;
 
 /**
@@ -59,26 +57,31 @@ public class AudioAnalyzer {
         return Math.max(MAX_CUT_DB, Math.min(MAX_BOOST_DB, TARGET_DB - loud));
     }
 
-    /** 处理 dir/<mid>（mp3）成 dir/<mid>.m4a：去掉首尾静音，整首乘同一个增益。不删 mp3。失败抛异常，不留半个文件。 */
-    void process(String mid) throws Exception {
+    /** 处理 dir/<mid>（mp3）成 dir/<mid>.m4a：解码一次（PCM 放内存），去掉首尾静音，整首乘同一个增益。不删 mp3。失败抛异常，不留半个文件。 */
+    synchronized void process(String mid) throws Exception {  // 整首 PCM 放内存，同一时间只处理一首
         File f = new File(dir, mid);
         File out = new File(dir, mid + ".m4a");
         File part = new File(dir, mid + ".m4a.part");
         long t0 = System.currentTimeMillis();
         try {
-            double[] ms = measure(f);
+            Wav w = decode(f);
+            long t1 = System.currentTimeMillis();
+            Runtime rt = Runtime.getRuntime();
+            L.i("process decoded " + mid + " pcmMB=" + (w.n * 2L >> 20) + " heapUsedMB=" + ((rt.totalMemory() - rt.freeMemory()) >> 20)
+                    + " heapMaxMB=" + (rt.maxMemory() >> 20));
+            double[] ms = measure(w);
             double loud = loudOf(ms);
             double gA = gainDb(loud);
             int[] se = span(f, ms);
-            long t1 = System.currentTimeMillis();
-            encode(f, part, se[0], se[1], gA);
+            long t2 = System.currentTimeMillis();
+            encode(w, part, se[0], se[1], gA);
             try (FileOutputStream o = new FileOutputStream(part, true)) {
                 o.write(ByteBuffer.allocate(16).putInt(16).putInt(FREE).putInt(MAGIC).putInt(se[0]).array());
             }
             if (!part.renameTo(out)) throw new Exception("rename");
             L.i("process done " + mid + " start=" + se[0] + " end=" + se[1] + " loud=" + String.format(Locale.US, "%.1f", loud)
                     + " gainDb=" + String.format(Locale.US, "%.1f", gA)
-                    + " measureMs=" + (t1 - t0) + " encodeMs=" + (System.currentTimeMillis() - t1) + " size=" + out.length());
+                    + " decodeMs=" + (t1 - t0) + " measureMs=" + (t2 - t1) + " encodeMs=" + (System.currentTimeMillis() - t2) + " size=" + out.length());
         } finally {
             part.delete();
         }
@@ -97,12 +100,16 @@ public class AudioAnalyzer {
         }
     }
 
-    /** 逐个解码出来的 PCM 缓冲。rate、ch 是当前输出格式。 */
-    interface Pcm {
-        void on(ShortBuffer s, int rate, int ch) throws Exception;
+    /** 整首解码出来的 PCM（16 位，各声道交错）。a 按时长一次开够，n 是已填的样本数。 */
+    static class Wav {
+        short[] a;
+        int n, rate, ch;
     }
 
-    static void decode(File f, Pcm sink) throws Exception {
+    static final int IN_BYTES = 65536;  // 解码、编码输入 buffer 大小：默认只有 1 个 mp3 帧 / 4 KB，来回次数太多
+    static final int IN_FRAMES = 32;    // 解码时一个输入 buffer 最多放这么多个 mp3 帧（一帧最大约 1.7 KB，32 帧放得进 64 KB）
+
+    static Wav decode(File f) throws Exception {
         MediaExtractor me = new MediaExtractor();
         MediaCodec codec = null;
         try {
@@ -117,12 +124,18 @@ public class AudioAnalyzer {
                 }
             }
             if (fmt == null) throw new Exception("no audio track");
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, IN_BYTES);
             codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
             codec.configure(fmt, null, null, 0);
             codec.start();
 
-            int rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-            int ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+            Wav w = new Wav();
+            w.rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+            w.ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+            // 按时长一次开够（时长是估计值，留一点余量；真不够再按 1.25 倍长）。超过堆上限一半的歌不处理：整首放内存会 OOM
+            long len = fmt.getLong(MediaFormat.KEY_DURATION) * w.rate / 1000000 * w.ch + 65536;
+            if (len * 2 > Runtime.getRuntime().maxMemory() / 2) throw new Exception("too long");
+            w.a = new short[(int) len];
             boolean inEnd = false;
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             while (true) {
@@ -130,29 +143,41 @@ public class AudioAnalyzer {
                 if (!inEnd) {
                     int i = codec.dequeueInputBuffer(10000);
                     if (i >= 0) {
-                        int n = me.readSampleData(codec.getInputBuffer(i), 0);
-                        if (n < 0) {
+                        ByteBuffer ib = codec.getInputBuffer(i);
+                        long ts = me.getSampleTime();
+                        int off = 0;
+                        for (int k = 0; k < IN_FRAMES; k++) {
+                            int r = me.readSampleData(ib, off);
+                            if (r < 0) break;
+                            off += r;
+                            me.advance();
+                        }
+                        if (off == 0) {
                             codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inEnd = true;
                         } else {
-                            codec.queueInputBuffer(i, 0, n, me.getSampleTime(), 0);
-                            me.advance();
+                            codec.queueInputBuffer(i, 0, off, ts, 0);
                         }
                     }
                 }
                 int o = codec.dequeueOutputBuffer(info, 10000);
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat of = codec.getOutputFormat();
-                    rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-                    ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    w.rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    w.ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                 } else if (o >= 0) {
                     ByteBuffer b = codec.getOutputBuffer(o);
                     b.position(info.offset).limit(info.offset + info.size);
-                    sink.on(b.order(ByteOrder.nativeOrder()).asShortBuffer(), rate, ch);
+                    ShortBuffer s = b.order(ByteOrder.nativeOrder()).asShortBuffer();
+                    int r = s.remaining();
+                    if (w.n + r > w.a.length) w.a = Arrays.copyOf(w.a, Math.max(w.n + r, w.a.length * 5 / 4));
+                    s.get(w.a, w.n, r);
+                    w.n += r;
                     codec.releaseOutputBuffer(o, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
                 }
             }
+            return w;
         } finally {
             if (codec != null) {
                 try { codec.stop(); } catch (Exception ignored) { }
@@ -199,31 +224,25 @@ public class AudioAnalyzer {
         }
     }
 
-    /** 解码整首，每 20ms 算一次 K 加权均方（各声道平均，满幅 = 1）。 */
-    static double[] measure(File f) throws Exception {
-        List<Double> ms = new ArrayList<>();
-        KFilter[][] k = new KFilter[1][];
-        double[] sum = new double[1];
-        int[] cnt = new int[1];
-        decode(f, (s, rate, ch) -> {
-            if (k[0] == null) {
-                k[0] = new KFilter[ch];
-                for (int c = 0; c < ch; c++) k[0][c] = new KFilter(rate);
+    /** 每 20ms 算一次 K 加权均方（各声道平均，满幅 = 1）。 */
+    static double[] measure(Wav w) {
+        int ch = w.ch;
+        KFilter[] k = new KFilter[ch];
+        for (int c = 0; c < ch; c++) k[c] = new KFilter(w.rate);
+        int win = w.rate * WIN_MS / 1000 * ch;
+        double[] ms = new double[w.n / win];
+        int m = 0, cnt = 0;
+        double sum = 0;
+        for (int i = 0; i < w.n; i++) {
+            double x = k[cnt % ch].f(w.a[i] / 32768.0);
+            sum += x * x;
+            if (++cnt == win) {
+                ms[m++] = sum / win;
+                sum = 0;
+                cnt = 0;
             }
-            int win = rate * WIN_MS / 1000 * ch;
-            while (s.hasRemaining()) {
-                double x = k[0][cnt[0] % ch].f(s.get() / 32768.0);
-                sum[0] += x * x;
-                if (++cnt[0] == win) {
-                    ms.add(sum[0] / win);
-                    sum[0] = 0;
-                    cnt[0] = 0;
-                }
-            }
-        });
-        double[] r = new double[ms.size()];
-        for (int i = 0; i < r.length; i++) r[i] = ms.get(i);
-        return r;
+        }
+        return ms;
     }
 
     /** 整首响度（dB）：每个窗口为中心的 3 秒响度里，第 90 百分位（低于 GATE_DB 的不算）。 */
@@ -260,37 +279,34 @@ public class AudioAnalyzer {
         return new int[]{Math.max(0, rawStart - PRE_MS), Math.min(total, rawEnd + POST_MS)};
     }
 
-    /** 再解码一遍，只留 [start, end] 毫秒之间的样本，整首乘同一个增益、软削波，边解码边编成 AAC 写进 out（m4a）。 */
-    static void encode(File in, File out, int start, int end, double gainDb) throws Exception {
+    /** 从内存里的 PCM 只取 [start, end] 毫秒之间的样本，整首乘同一个增益、软削波，编成 AAC 写进 out（m4a）。 */
+    static void encode(Wav w, File out, int start, int end, double gainDb) throws Exception {
         double g = Math.pow(10, gainDb / 20);
-        Aac[] aac = new Aac[1];
-        long[] pos = new long[1];  // 已读的样本数（各声道合计）
-        long[] clip = new long[1];
+        int ch = w.ch;
+        int from = (int) ((long) start * w.rate / 1000 * ch), to = (int) Math.min(w.n, (long) end * w.rate / 1000 * ch);  // 样本下标（各声道合计）
+        short[] o = new short[IN_BYTES / 2 / ch * ch];  // 每次喂编码器的一块（整数帧）
+        long clip = 0;
+        Aac aac = new Aac(out, w.rate, ch);
         try {
-            decode(in, (s, rate, ch) -> {
-                if (aac[0] == null) aac[0] = new Aac(out, rate, ch);
-                long from = (long) start * rate / 1000, to = (long) end * rate / 1000;  // 帧
-                short[] o = new short[s.remaining()];
-                int n = 0;
-                while (s.hasRemaining()) {
-                    long frame = pos[0]++ / ch;
-                    double x = s.get() / 32768.0 * g;
-                    if (frame < from || frame >= to) continue;
+            for (int i = from; i < to; ) {
+                int n = Math.min(o.length, to - i);
+                for (int j = 0; j < n; j++) {
+                    double x = w.a[i++] / 32768.0 * g;
                     double ax = Math.abs(x);
                     if (ax > KNEE) {
-                        clip[0]++;
+                        clip++;
                         ax = KNEE + (CEIL - KNEE) * Math.tanh((ax - KNEE) / (CEIL - KNEE));
                         x = Math.copySign(ax, x);
                     }
-                    o[n++] = (short) Math.max(-32768, Math.min(32767, Math.round(x * 32768)));
+                    o[j] = (short) Math.max(-32768, Math.min(32767, Math.round(x * 32768)));
                 }
-                aac[0].write(Arrays.copyOf(o, n));
-            });
-            aac[0].finish();
+                aac.write(o, n);
+            }
+            aac.finish();
         } finally {
-            if (aac[0] != null) aac[0].close();
+            aac.close();
         }
-        L.i("process softClipped=" + clip[0]);
+        L.i("process softClipped=" + clip);
     }
 
     /** PCM 编成 AAC LC，写 m4a。 */
@@ -311,6 +327,7 @@ public class AudioAnalyzer {
             MediaFormat fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, ch);
             fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, BITRATE);
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, IN_BYTES);
             enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
             try {
                 enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -321,9 +338,9 @@ public class AudioAnalyzer {
             }
         }
 
-        void write(short[] a) throws Exception {
+        void write(short[] a, int len) throws Exception {
             int p = 0;
-            while (p < a.length) {
+            while (p < len) {
                 if (Thread.currentThread().isInterrupted()) throw new Exception("stop");
                 int i = enc.dequeueInputBuffer(10000);
                 if (i < 0) {
@@ -331,7 +348,7 @@ public class AudioAnalyzer {
                     continue;
                 }
                 ByteBuffer b = enc.getInputBuffer(i);
-                int n = Math.min(a.length - p, b.capacity() / 2);
+                int n = Math.min(len - p, b.capacity() / 2);
                 n -= n % ch;
                 b.clear();
                 b.order(ByteOrder.nativeOrder()).asShortBuffer().put(a, p, n);
@@ -343,7 +360,7 @@ public class AudioAnalyzer {
         }
 
         void finish() throws Exception {
-            write(new short[2048 * ch]);  // 补一段静音：编码器和解码器共延迟 2048 帧，不补的话结尾最后约 50 ms 会被吃掉
+            write(new short[2048 * ch], 2048 * ch);  // 补一段静音：编码器和解码器共延迟 2048 帧，不补的话结尾最后约 50 ms 会被吃掉
             int i;
             while ((i = enc.dequeueInputBuffer(10000)) < 0) {
                 if (Thread.currentThread().isInterrupted()) throw new Exception("stop");

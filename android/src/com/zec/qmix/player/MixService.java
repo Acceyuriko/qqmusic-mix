@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -89,6 +90,8 @@ public class MixService extends Service {
     final ExecutorService ex = Executors.newSingleThreadExecutor();
     final ExecutorService imgEx = Executors.newSingleThreadExecutor();
     final ExecutorService dlEx = Executors.newSingleThreadExecutor();  // 预下载，同一时间只下一首
+    final ExecutorService procEx = Executors.newSingleThreadExecutor();  // 预取的处理（解码、编码），和 dlEx 的下载流水线并行
+    Future<?> lastProc;  // 上一首预取的处理任务；只在 dlEx 线程里读写
     final ExecutorService playEx = Executors.newCachedThreadPool();  // 要播的歌没有 m4a 时，下载 + 处理在这里等
     final Map<String, Object> locks = new ConcurrentHashMap<>();  // 每首歌一把锁：预取和播放不会同时处理同一首
     final ExecutorService lrcEx = Executors.newSingleThreadExecutor();  // 拿歌词
@@ -528,8 +531,18 @@ public class MixService extends Service {
                 long t0 = SystemClock.elapsedRealtime();
                 L.i("prefetch start " + mid);
                 try {
-                    ensureM4a(mid, url0);
-                    L.i("prefetch done " + mid + " " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                    fetch(mid, url0);
+                    // 下载完就交给 procEx 处理，本线程接着下载下一首；再等上一首处理完，这样最多只提前下载 1 首
+                    Future<?> f = procEx.submit(() -> {
+                        try {
+                            ensureM4a(mid, url0);
+                            L.i("prefetch done " + mid + " " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                        } catch (Exception e) {
+                            L.i("cache fail " + mid + " " + e);
+                        }
+                    });
+                    if (lastProc != null) lastProc.get();
+                    lastProc = f;
                 } catch (NoUrl e) {
                     L.i("cache no url " + mid + " -> replace");
                     replaceNoUrl(mid);
@@ -549,6 +562,14 @@ public class MixService extends Service {
     }
 
     static class NoUrl extends Exception {
+    }
+
+    /** 保证有 mp3 可处理（预取的下载阶段）：已有 m4a 或 mp3 就什么都不做。和 ensureM4a 用同一把锁。 */
+    void fetch(String mid, String url0) throws Exception {
+        File f = new File(audioDir, mid);
+        synchronized (locks.computeIfAbsent(mid, k -> new Object())) {
+            if (!f.exists() && !new File(audioDir, mid + ".m4a").exists()) download(mid, url0, f);
+        }
     }
 
     /**
@@ -1124,6 +1145,7 @@ public class MixService extends Service {
         lrcEx.shutdownNow();
         repEx.shutdownNow();
         dlEx.shutdownNow();
+        procEx.shutdownNow();
         playEx.shutdownNow();
         fillEx.shutdownNow();
         unregisterReceiver(noisy);
