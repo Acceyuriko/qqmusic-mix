@@ -25,10 +25,13 @@ public class Mixer {
 
     final Context ctx;
     final SharedPreferences sp;
+    final SharedPreferences psp;  // played 单独一个文件：sp 里的 state 每 2 秒写盘，不能带上越来越长的 played
     final List<Track> favs = new ArrayList<>();
     final Set<String> favMids = new HashSet<>();
     final Set<String> favNames = new HashSet<>();
     final List<String> history = new ArrayList<>();
+    final List<String> played = new ArrayList<>();  // 播过的歌（收藏+雷达），最近的在前；主线程写，补歌线程读，都在 synchronized(played) 里
+    static final int SKIP_DIV = 5;  // 选收藏歌时，去掉最近播过的 1/SKIP_DIV（20%）的收藏歌
     int radarPage = 2;
     final List<Track> radarBuf = new ArrayList<>();
     int pos = 0;
@@ -41,6 +44,7 @@ public class Mixer {
     Mixer(Context c) {
         ctx = c;
         sp = c.getSharedPreferences("qmix", 0);
+        psp = c.getSharedPreferences("played", 0);
     }
 
     static String norm(String s) {
@@ -64,6 +68,18 @@ public class Mixer {
         JSONArray h = new JSONArray(sp.getString("history", "[]"));
         history.clear();
         for (int i = 0; i < h.length(); i++) history.add(h.getString(i));
+        synchronized (played) {
+            played.clear();
+            if (psp.contains("played")) {
+                JSONArray pl = new JSONArray(psp.getString("played", "[]"));
+                for (int i = 0; i < pl.length(); i++) played.add(pl.getString(i));
+            } else {
+                // 第一次：用 history 的顺序预填一次，以后不再用 history 当 played
+                played.addAll(history);
+                psp.edit().putString("played", new JSONArray(played).toString()).apply();
+                L.i("played seeded from history size=" + played.size());
+            }
+        }
 
         int num = 500;
         int begin = 0;
@@ -115,24 +131,46 @@ public class Mixer {
         }
     }
 
+    /** 播满 30 秒（或播完）时记一笔：同一首挪到最前，不限长度。 */
+    void addPlayed(String mid) {
+        synchronized (played) {
+            played.remove(mid);
+            played.add(0, mid);
+            psp.edit().putString("played", new JSONArray(played).toString()).apply();
+            L.i("played add " + mid + " size=" + played.size());
+        }
+    }
+
     Track pickFav() {
+        List<String> pl;
+        synchronized (played) { pl = new ArrayList<>(played); }
+        int skipN = favs.size() / SKIP_DIV;
+        Set<String> skip = new HashSet<>();
+        for (String m : pl) {
+            if (skip.size() >= skipN) break;
+            if (favMids.contains(m)) skip.add(m);
+        }
+        List<Track> pool = new ArrayList<>();
+        for (Track f : favs) if (!skip.contains(f.mid)) pool.add(f);
+        L.i("pick fav pool=" + pool.size() + " excluded=" + skip.size() + " played=" + pl.size());
+
         int n = history.size();
         Map<String, Integer> idx = new HashMap<>();
         for (int i = 0; i < n; i++) idx.put(history.get(i), i);
 
         double total = 0;
-        double[] w = new double[favs.size()];
-        for (int i = 0; i < favs.size(); i++) {
-            Integer k = idx.get(favs.get(i).mid);
+        double[] w = new double[pool.size()];
+        for (int i = 0; i < pool.size(); i++) {
+            Integer k = idx.get(pool.get(i).mid);
             w[i] = k == null ? n + 1 : k + 1;
             total += w[i];
         }
         double r = Math.random() * total;
-        for (int i = 0; i < favs.size(); i++) {
+        for (int i = 0; i < pool.size(); i++) {
             r -= w[i];
-            if (r <= 0) return favs.get(i);
+            if (r <= 0) return pool.get(i);
         }
-        return favs.get(favs.size() - 1);
+        return pool.get(pool.size() - 1);
     }
 
     void fillRadar() throws Exception {

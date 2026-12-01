@@ -1144,6 +1144,7 @@ public class MixService extends Service {
             return;
         }
         reportedThis = true;
+        mixer.addPlayed(t.mid);
         if (loginBad) {
             L.i("report skip " + t.mid + " login bad");
             return;
