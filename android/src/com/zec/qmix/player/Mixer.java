@@ -54,15 +54,6 @@ public class Mixer {
                 .toLowerCase();
     }
 
-    /** 和 avoid 里任何一首 mid 相同，或规范化歌名相同，就算重复。 */
-    static boolean dup(Track t, List<Track> avoid) {
-        String n = norm(t.name);
-        for (Track x : avoid) {
-            if (x.mid.equals(t.mid) || norm(x.name).equals(n)) return true;
-        }
-        return false;
-    }
-
     synchronized void load() throws Exception {
         Qq.init(ctx);
         JSONArray h = new JSONArray(sp.getString("history", "[]"));
@@ -211,11 +202,11 @@ public class Mixer {
         sp.edit().putString("history", new JSONArray(history).toString()).apply();
     }
 
-    /** avoid = 队列里已有的和最近播过的歌；抽到重复的就换一首同类型的。 */
-    synchronized Track buildOne(List<Track> avoid) throws Exception {
+    /** 按 PATTERN 补一首；选歌失败或没地址就换一首同类型的。 */
+    synchronized Track buildOne() throws Exception {
         int k = pos;
         try {
-            return buildOne(PATTERN[(pos++) % PATTERN.length], avoid);
+            return buildOne(PATTERN[(pos++) % PATTERN.length]);
         } catch (IOException e) {
             pos = k;  // 网络不通没补出歌：不白用顺序位置
             throw e;
@@ -223,7 +214,7 @@ public class Mixer {
     }
 
     /** 指定类型：换掉没地址的歌时用，不动 pos，类型顺序不变。 */
-    synchronized Track buildOne(String kind, List<Track> avoid) throws Exception {
+    synchronized Track buildOne(String kind) throws Exception {
         for (int i = 0; i < 6; i++) {
             Track t;
             try {
@@ -235,10 +226,6 @@ public class Mixer {
                 continue;
             }
             if (t == null) continue;
-            if (dup(t, avoid)) {
-                L.i("refill skip dup " + kind + " " + t.mid + " " + t.name);
-                continue;
-            }
 
             String u;
             long t0 = SystemClock.elapsedRealtime();

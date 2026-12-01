@@ -109,7 +109,6 @@ public class MixService extends Service {
     File audioDir;
     AudioAnalyzer analyzer;
 
-    static final int NO_REPEAT = 20;  // 最近播过的这么多首（含正在播的）不重复
     static final long KEEP_MS = 360L * 24 * 3600 * 1000;
     static final long MIN_FREE = 500L * 1024 * 1024;
     final Handler main = new Handler(Looper.getMainLooper());
@@ -312,18 +311,7 @@ public class MixService extends Service {
         return false;
     }
 
-    /** 补歌要避开的歌：队列里的 + 最近播过的 NO_REPEAT-1 首（队首正在播的算 1 首）。在 queue 锁里一次拷 queue 和 stack，再取，别的线程同时改也不会出错。 */
-    List<Track> avoidList() {
-        List<Track> a, s;
-        synchronized (queue) {
-            a = new ArrayList<>(queue);
-            s = new ArrayList<>(stack);
-        }
-        a.addAll(s.subList(Math.max(0, s.size() - (NO_REPEAT - 1)), s.size()));
-        return a;
-    }
-
-    /** 同一时间只有一个补歌或换歌在跑：refill 和 replaceNoUrl 共用 this 这把锁（网络慢时后来的要等）；avoid 和队列长度拿到锁后才读。 */
+    /** 同一时间只有一个补歌或换歌在跑：refill 和 replaceNoUrl 共用 this 这把锁（网络慢时后来的要等）；队列长度拿到锁后才读。 */
     synchronized void refill() {
         renewCheck();  // 登录续期（有条件才真的试）
         mixer.refreshFavs();  // 每天一次
@@ -337,17 +325,15 @@ public class MixService extends Service {
             mixer.netFail = false;
         }
         List<Track> add = new ArrayList<>();
-        List<Track> avoid = avoidList();
         while (queue.size() + add.size() < 7) {
             Track t;
             try {
-                t = mixer.buildOne(avoid);
+                t = mixer.buildOne();
             } catch (Exception e) {
                 break;
             }
             if (t == null) break;
             add.add(t);
-            avoid.add(t);
         }
         synchronized (queue) {
             queue.addAll(add);
@@ -659,7 +645,7 @@ public class MixService extends Service {
         notifyUpdate();
     }
 
-    /** 预下载发现队里某首（不是队首）没地址：换成同类型的另一首（避开队里和最近 19 首），队列长度、类型顺序不变。队首没地址由播放流程跳过。 */
+    /** 预下载发现队里某首（不是队首）没地址：换成同类型的另一首，队列长度、类型顺序不变。队首没地址由播放流程跳过。 */
     void replaceNoUrl(String mid) {
         fillEx.execute(() -> {
             Track bad;
@@ -670,9 +656,8 @@ public class MixService extends Service {
             }
             Track n = null;
             synchronized (MixService.this) {  // 和 refill 同一把锁：不会同时补歌和换歌
-                List<Track> avoid = avoidList();
                 try {
-                    n = mixer.buildOne(bad.kind, avoid);
+                    n = mixer.buildOne(bad.kind);
                 } catch (Exception ignored) {
                 }
             }
